@@ -143,6 +143,65 @@ def ground_contact_side(coord, bbox):
     return 'down' if dy > 0 else 'up'
 
 
+# 横向和纵向原图偏移均不超过 4 像素时，框中心附近的位置差不足以稳定区分侧别。
+# 门槛按用户要求固定，单位为原图像素；只切换方向证据，不改变对象归属和连接。
+ENDPOINT_CENTER_WIRE_THRESHOLD_PX = 4
+
+
+def endpoint_power_ground_side(coord, bbox, contacts, component_id, pin_id,
+                               source_terminals, debug_terminals, physical_nets):
+    """由唯一接触点判断电源/地引脚侧别，并返回侧别和证据来源。
+
+    中心附近使用该对象已归属接触点的源导线切向；必须能核对正式终端、
+    物理网络及其导线分支，缺失或矛盾时返回未知，不借用相邻对象的导线。
+    其他位置完全沿用原来的框中心归一化方法；不移动原坐标或改变网络。
+    """
+    if coord is None or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None, 'missing_contact_or_bbox'
+    x1, y1, x2, y2 = bbox
+    if x2 <= x1 or y2 <= y1:
+        return None, 'invalid_bbox'
+    x, y = point(coord)
+    if (abs(x-(x1+x2)/2) > ENDPOINT_CENTER_WIRE_THRESHOLD_PX or
+            abs(y-(y1+y2)/2) > ENDPOINT_CENTER_WIRE_THRESHOLD_PX):
+        side = ground_contact_side(coord, bbox)
+        return side, 'source_box_contact' if side else 'ambiguous_source_geometry'
+
+    sides = set()
+    matching = [c for c in contacts if c.get('point') is not None and point(c['point']) == (x, y)]
+    for contact in matching:
+        tid = contact.get('terminal_id')
+        source = source_terminals.get(tid, {})
+        debug = debug_terminals.get(tid, {})
+        wire = debug.get('source_terminal') or {}
+        if (source.get('component_id') != component_id or source.get('pin_id') != pin_id or
+                debug.get('component_id') != component_id or debug.get('pin_id') != pin_id or
+                source.get('point') is None or point(source['point']) != (x, y) or
+                wire.get('point') is None or point(wire['point']) != (x, y)):
+            return None, 'wire_terminal_mismatch'
+        net_id = source.get('physical_net_id')
+        group = physical_nets.get(net_id, {})
+        branch_id = wire.get('branch_id')
+        if (not net_id or debug.get('physical_net_id') != net_id or
+                tid not in group.get('terminal_ids', []) or branch_id is None or
+                not any(path.get('branch_id') == branch_id for path in group.get('paths', []))):
+            return None, 'wire_branch_unverified'
+        tangent = wire.get('tangent')
+        if not isinstance(tangent, (list, tuple)) or len(tangent) != 2:
+            return None, 'wire_tangent_missing'
+        try:
+            tx, ty = map(float, tangent)
+        except (TypeError, ValueError):
+            return None, 'wire_tangent_invalid'
+        if not math.isfinite(tx) or not math.isfinite(ty) or math.isclose(abs(tx), abs(ty), rel_tol=0, abs_tol=1e-9):
+            return None, 'wire_tangent_ambiguous'
+        sides.add(('right' if tx > 0 else 'left') if abs(tx) > abs(ty)
+                  else ('down' if ty > 0 else 'up'))
+    if len(sides) != 1:
+        return None, 'wire_tangent_missing_or_conflicting'
+    return sides.pop(), 'source_wire_tangent'
+
+
 def load(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
@@ -457,7 +516,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261109.v11',
+             'conversion_rules_version': '20261110.v12',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -473,9 +532,9 @@ def convert(source_path):
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
              'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判为电源/接地/网络名称，无文本默认电源；arrow 保留箭头',
              'chip_pin_coordinate_policy': '仅用冻结接触/anchor_point、源引脚关系的 OCR 框投射检测边框；不重新运行 CV 或引脚匹配',
-             'ground_orientation_policy': '接地单引脚按源符号框和唯一接触点保存 H/V、引脚侧别和原像素坐标；未知保持 NULL',
+             'ground_orientation_policy': '接地单引脚中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'ground_orientation_mappings': [],
-             'circle_power_orientation_policy': 'Circle 和 T-shape 电源按源符号框与唯一接触点记录 H/V、引脚侧别及原像素坐标；未知保持 NULL',
+             'circle_power_orientation_policy': 'Circle 和 T-shape 电源中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'circle_power_orientation_mappings': [],
              'pin_number_policy': '保留明确印刷号，缺号分配未占用正整数；sequence 仅保存明确印刷号',
              'excluded_raw_branches': [],
@@ -501,6 +560,9 @@ def convert(source_path):
             reference_counts.update(names)
     reserved = label_names | explicit_refs | set(endpoint_relabels.values())
     debug_components = {c['id']: c for c in debug.get('components', [])}
+    direction_source_terminals = {t['id']: t for t in source.get('terminals', [])}
+    direction_debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
+    direction_physical_nets = {n['id']: n for n in (source.get('wire_geometry') or {}).get('physical_nets', [])}
     def generated(prefix):
         while True:
             counts[prefix] += 1
@@ -636,7 +698,10 @@ def convert(source_path):
             elif typ == '接地符号':
                 # 接地需要同时保存轴向与引脚侧别，H/V 单独不能区分上下或左右。
                 # 仅采用源结果唯一的单引脚接触；缺失、多接触或歧义不补造方向。
-                side = ground_contact_side(coord, c['bbox']) if coord is not None and len(ps) == 1 and len(source_pins) == 1 else None
+                side, basis = (endpoint_power_ground_side(coord, c['bbox'], contacts, c['id'], p.get('id'),
+                               direction_source_terminals, direction_debug_terminals, direction_physical_nets)
+                               if coord is not None and len(ps) == 1 and len(source_pins) == 1
+                               else (None, 'missing_or_multiple_contacts'))
                 if coord is not None and len(ps) == 1:
                     target_pin['x_y'] = xy(coord)
                 if side is not None:
@@ -645,7 +710,7 @@ def convert(source_path):
                 orientation = {'source_id': c['id'], 'source_pin_id': p.get('id'),
                                'target_endpoint': endpoint, 'source_bbox': list(c['bbox']),
                                'contact_point': xy(coord) if coord is not None and len(ps) == 1 else [],
-                               'direction': obj['direction'], 'pin_side': side,
+                               'direction': obj['direction'], 'pin_side': side, 'basis': basis,
                                'symbol_facing': {'up': 'down', 'down': 'up', 'left': 'right', 'right': 'left'}.get(side),
                                'status': 'mapped' if side is not None else 'unresolved'}
                 audit['ground_orientation_mappings'].append(orientation)
@@ -655,7 +720,10 @@ def convert(source_path):
             elif c['category'] in ENDPOINT_CATEGORIES and typ == '电源符号':
                 # 处理原 Circle 和 T-shape 电源；使用源符号框而非转换时可能替换的文本框。
                 # 唯一接触点单位为原图像素；中心、对角线或退化框无法确定侧别时不猜测。
-                side = ground_contact_side(coord, c['bbox']) if coord is not None and len(ps) == 1 and len(source_pins) == 1 else None
+                side, basis = (endpoint_power_ground_side(coord, c['bbox'], contacts, c['id'], p.get('id'),
+                               direction_source_terminals, direction_debug_terminals, direction_physical_nets)
+                               if coord is not None and len(ps) == 1 and len(source_pins) == 1
+                               else (None, 'missing_or_multiple_contacts'))
                 if coord is not None and len(ps) == 1:
                     target_pin['x_y'] = xy(coord)
                 if side is not None:
@@ -664,7 +732,7 @@ def convert(source_path):
                 orientation = {'source_id': c['id'], 'source_pin_id': p.get('id'),
                                'target_endpoint': endpoint, 'source_bbox': list(c['bbox']),
                                'contact_point': xy(coord) if coord is not None and len(ps) == 1 else [],
-                               'direction': obj['direction'], 'pin_side': side,
+                               'direction': obj['direction'], 'pin_side': side, 'basis': basis,
                                'symbol_facing': {'up': 'down', 'down': 'up', 'left': 'right', 'right': 'left'}.get(side),
                                'status': 'mapped' if side is not None else 'unresolved'}
                 audit['circle_power_orientation_mappings'].append(orientation)
