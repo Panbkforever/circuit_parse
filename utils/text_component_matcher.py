@@ -8,6 +8,7 @@ import platform
 import json
 from .star_flow_matcher import STARFlowMatcher
 from .star_joint_matcher import JointConfig, STARJointMatcher
+from .star_joint_semantics import parse_text_features, resolved_text_parts
 from .chip_text_policy import is_collection_only, mark_chip_collected_text
 
 try:
@@ -408,6 +409,39 @@ class TextComponentMatcher:
                 "match_type": "chip_contain" if c["category"] == "chip" else "star_flow_pending"
             })
         
+        # 独立 DNI 标记优先绑定最近的电容或电阻，避免被芯片或其他器件截走。
+        # 距离为文本框与器件框之间的最短欧氏距离（像素）；重叠或同距时按框中心
+        # 距离、器件原始顺序依次打破平局。不设距离上限；没有电容或电阻时保留原流程。
+        dni_candidates = [c for c in normal_comps if c.get("category") in {"capacitor", "resistor"}]
+        for text_idx, text in enumerate(texts):
+            if (str(text.get("text", "")).strip().upper() != "DNI" or
+                    not dni_candidates or is_collection_only(text)):
+                continue
+            tx1, ty1, tx2, ty2 = map(float, text["coord"])
+            tx1, tx2 = sorted((tx1, tx2))
+            ty1, ty2 = sorted((ty1, ty2))
+            def distance_key(component):
+                cx1, cy1, cx2, cy2 = map(float, component["bbox"])
+                cx1, cx2 = sorted((cx1, cx2))
+                cy1, cy2 = sorted((cy1, cy2))
+                gap = np.hypot(max(cx1 - tx2, tx1 - cx2, 0.0),
+                               max(cy1 - ty2, ty1 - cy2, 0.0))
+                center = np.hypot((cx1 + cx2 - tx1 - tx2) / 2,
+                                  (cy1 + cy2 - ty1 - ty2) / 2)
+                return gap, center
+            component = min(dni_candidates, key=distance_key)
+            features = parse_text_features(text)
+            roles, parts = resolved_text_parts(text, features, component["category"], "attribute")
+            bound = dict(text, star_role="attribute", star_roles=roles, text_parts=parts,
+                         parsed_attributes=features.attributes, semantic_features=features.as_dict(),
+                         binding_rule="dni_nearest_capacitor_or_resistor")
+            for result in match_result:
+                if result["component"] is component:
+                    result["matched_texts"].append(bound)
+                    result["match_type"] = "dni_nearest_capacitor_or_resistor"
+                    break
+            matched_text_indices.add(text_idx)
+
         # 步骤4：芯片一对多几何绑定。
         # 数值+物理单位文本不进入芯片分支，继续留给后续普通元件匹配。
         # 处理检测框坐标和空间位置
@@ -423,6 +457,8 @@ class TextComponentMatcher:
         }
 
         for text_idx, text in enumerate(texts):
+            if text_idx in matched_text_indices:
+                continue
             if not str(text.get("text", "")).strip():
                 continue
             if self.is_numeric_unit_annotation(text.get("text", "")):

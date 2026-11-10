@@ -55,6 +55,8 @@ _EXTERNAL_EXACT_TEXT_REPLACEMENTS = {
     "Voc": "Vcc",
     "— SPI CS B/WAKE UP": "SPI_CS_B/WAKE_UP",
     "Enable O": "Enable",
+    # 仅对芯片外完整文本 EO 作精确替换，保留其他包含 EO 的名称。
+    "EO": "E",
     # 仅修正这六条完整文本中的空心端点误读，不通用删除其它名称末尾的 O。
     "VCC O": "VCC",
     "PWDN O": "PWDN",
