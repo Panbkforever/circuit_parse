@@ -50,7 +50,7 @@ def endpoint_network_name(component):
     """Circle 或 T-shape 有文本且未命中电源/接地/电压时，转为网络名称。
 
     多条绑定文本沿用已有输出顺序，以空格连接；任一独立文本命中即保留原类型。
-    arrow 保持箭头，不再按端点规则改类。
+    arrow 使用独立的原网表名称继承规则，不走此处的端点判类。
     """
     if component.get('category') not in ENDPOINT_CATEGORIES:
         return None
@@ -59,6 +59,61 @@ def endpoint_network_name(component):
     if not texts or any(endpoint_text_rule(t) != 'network_name' for t in texts):
         return None
     return ' '.join(texts)
+
+
+def arrow_network_names(source):
+    """按源物理网络获取箭头名称，不按同名文本合并网络。
+
+    优先使用自身文本；缺文本时使用同一物理网络上唯一的其他箭头文本，
+    再使用唯一的芯片引脚名称或明确上游引脚号。缺失或候选冲突时返回
+    unknown，避免用电气归并网络、自动组织号或任意候选虚构名称。
+    """
+    components = {c['id']: c for c in source.get('components', [])}
+    arrows = {cid: c for cid, c in components.items() if c.get('category') == 'arrow'}
+    own = {cid: list(dict.fromkeys(str(a['content']).strip()
+                                   for a in c.get('text_attributes', [])
+                                   if a.get('content') and str(a['content']).strip()))
+           for cid, c in arrows.items()}
+    terminals = {t['id']: t for t in source.get('terminals', [])}
+    groups, arrow_groups = defaultdict(list), defaultdict(set)
+    for t in terminals.values():
+        physical = t.get('physical_net_id')
+        if not physical:
+            continue
+        groups[physical].append(t)
+        if t.get('component_id') in arrows:
+            arrow_groups[t['component_id']].add(physical)
+    result = {}
+    for cid, component in arrows.items():
+        if own[cid]:
+            result[cid] = {'name': ' '.join(own[cid]), 'basis': 'own_text'}
+            continue
+        others, chip_names = set(), set()
+        for physical in arrow_groups[cid]:
+            for t in groups[physical]:
+                other = t.get('component_id')
+                if other in arrows and other != cid and own[other]:
+                    others.add(' '.join(own[other]))
+                c = components.get(other, {})
+                if c.get('category') != 'chip':
+                    continue
+                pin = next((p for p in c.get('pins', []) if p.get('id') == t.get('pin_id')), None)
+                if not pin:
+                    continue
+                name = str(pin.get('name') or '').strip()
+                if not name and pin.get('number_kind') == 'upstream' and pin.get('number') is not None:
+                    name = str(pin['number']).strip()
+                if name:
+                    chip_names.add(name)
+        if len(others) == 1:
+            name, basis = next(iter(others)), 'other_arrow_text'
+        elif not others and len(chip_names) == 1:
+            name, basis = next(iter(chip_names)), 'chip_pin'
+        else:
+            name, basis = 'unknown', 'missing_or_ambiguous_source'
+        result[cid] = {'name': name, 'basis': basis, 'physical_net_ids': sorted(arrow_groups[cid]),
+                       'other_arrow_names': sorted(others), 'chip_pin_names': sorted(chip_names)}
+    return result
 
 # 中文类型与组织位号只负责序列化，不能据此前缀推断器件真实电气功能。
 TYPE_MAP = {
@@ -516,7 +571,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261110.v12',
+             'conversion_rules_version': '20261116.v13',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -530,7 +585,7 @@ def convert(source_path):
              'component_mapping': [], 'terminal_mapping': [], 'node_mapping': [],
              'evidenced_contact_mappings': [], 'rejected_contact_evidence': [],
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
-             'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判为电源/接地/网络名称，无文本默认电源；arrow 保留箭头',
+             'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判类；arrow 依据源物理网络名称转为无引脚网络名称，方向暂空',
              'chip_pin_coordinate_policy': '仅用冻结接触/anchor_point、源引脚关系的 OCR 框投射检测边框；不重新运行 CV 或引脚匹配',
              'ground_orientation_policy': '接地单引脚中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'ground_orientation_mappings': [],
@@ -551,14 +606,33 @@ def convert(source_path):
     reference_counts = label_counts.copy()
     endpoint_relabels = {c['id']: name for c in source['components']
                          if (name := endpoint_network_name(c)) is not None}
+    arrow_names = arrow_network_names(source)
+    arrow_counts = Counter(v['name'] for v in arrow_names.values())
+    # 箭头同名时使用后缀区分引用，value 始终保留最终文本，不改变物理连接。
+    occupied = label_names | explicit_refs | set(endpoint_relabels.values()) | set(arrow_counts)
+    arrow_refs, suffixes = {}, Counter()
+    for cid, info in arrow_names.items():
+        base = info['name']
+        if arrow_counts[base] == 1 and base not in label_names | explicit_refs | set(endpoint_relabels.values()):
+            ref = base
+        else:
+            while True:
+                suffixes[base] += 1
+                ref = f'{base}_{suffixes[base]}'
+                if ref not in occupied:
+                    break
+        occupied.add(ref)
+        arrow_refs[cid] = ref
     for c in source['components']:
+        if c['id'] in arrow_names:
+            continue
         if c['id'] in endpoint_relabels:
             # 每个源对象预留一个目标引用；同名对象由独立 ID 区分。
             reference_counts[endpoint_relabels[c['id']]] += 1
         else:
             names = {str(a['content']) for a in c.get('text_attributes', []) if a.get('role') == 'reference' and a.get('content')}
             reference_counts.update(names)
-    reserved = label_names | explicit_refs | set(endpoint_relabels.values())
+    reserved = label_names | explicit_refs | set(endpoint_relabels.values()) | set(arrow_refs.values())
     debug_components = {c['id']: c for c in debug.get('components', [])}
     direction_source_terminals = {t['id']: t for t in source.get('terminals', [])}
     direction_debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
@@ -586,6 +660,30 @@ def convert(source_path):
 
     for c in source['components']:
         attrs = c.get('text_attributes', [])
+        if c['id'] in arrow_names:
+            info, ref = arrow_names[c['id']], arrow_refs[c['id']]
+            # 网络名称无引脚；内部锚点仍来自源箭头接触，维持原路径与连通关系。
+            obj = add_component(ref, '网络名称', info['name'], c['bbox'], direction='')
+            obj['position'] = []
+            source_pins = c.get('pins', [])
+            contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
+            coords = list(dict.fromkeys(point(q['point']) for q in contacts if q.get('point') is not None))
+            if len(coords) > 1:
+                errors.append({'type': 'network_label_multiple_anchors', 'component_id': c['id'],
+                               'points': list(map(xy, coords)), 'detail': '箭头存在多个不同接触位置，不猜测合并'})
+            if coords:
+                anchors[ref] = coords[0]
+            for source_pin in source_pins:
+                pin_map[source_pin['id']] = ref
+            component_map[c['id']] = ref
+            entry = {'source_id': c['id'], 'source_category': 'arrow',
+                     'source_pin_ids': [p['id'] for p in source_pins],
+                     'source_text_attributes': attrs, 'ref': ref, 'id': None,
+                     'connection_reference': ref, 'type': '网络名称',
+                     'source_contacts': contacts, 'name_resolution': info}
+            audit['endpoint_reclassifications'].append(entry)
+            audit['component_mapping'].append({**entry, 'ref_source': info['basis']})
+            continue
         if c['id'] in endpoint_relabels:
             # 一个源对象仅生成一个目标对象；所有源引脚映射有记录，不按接触数复制器件。
             name = endpoint_relabels[c['id']]
@@ -1247,7 +1345,7 @@ def render_svg(main, audit, path):
     from html import escape
     geometry = {record['connection_index']: record for record in audit['connection_geometry']}
     pts = [point(p) for record in geometry.values() for p in record['points']]
-    boxes = [c['position'] for c in main['components']]
+    boxes = [c['position'] for c in main['components'] if len(c['position']) == 4]
     xs = [p[0] for p in pts]+[v for b in boxes for v in (b[0],b[2])]
     ys = [p[1] for p in pts]+[v for b in boxes for v in (b[1],b[3])]
     x0,y0,x1,y1 = min(xs,default=0)-20,min(ys,default=0)-20,max(xs,default=100)+20,max(ys,default=100)+20
@@ -1256,6 +1354,8 @@ def render_svg(main, audit, path):
         points = ' '.join(f'{fmt(p[0])},{fmt(p[1])}' for p in geometry[i]['points'])
         out.append(f'<polyline points="{points}" fill="none" stroke="#2463a0" stroke-width="1"/>')
     for c in main['components']:
+        if len(c['position']) != 4:
+            continue
         x,y,x2,y2 = c['position']
         if c['type']=='连接节点':
             continue
