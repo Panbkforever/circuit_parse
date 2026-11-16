@@ -115,6 +115,303 @@ def arrow_network_names(source):
                        'other_arrow_names': sorted(others), 'chip_pin_names': sorted(chip_names)}
     return result
 
+
+def arrow_direction_from_image(image, bbox):
+    """分析箭头框内的原图形状，返回方向及可审计的判断依据。
+
+    bbox 与图像使用同一原图像素坐标；使用实心截面渐变或封闭空心尖头证据。
+    方向未知返回空串；纹理、对称菱形、低分辨率及轴向冲突不猜测。
+    阈值为已有结果中的保守经验值，不能替代新数据上的人工核验。
+    """
+    if image is None:
+        return '', {'reason': 'original_image_unavailable'}
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return '', {'reason': 'invalid_bbox'}
+    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(image.width - 1, x2), min(image.height - 1, y2)
+    width, height = x2 - x1 + 1, y2 - y1 + 1
+    # 短边少于 6 像素时无法可靠区分前景和线宽。
+    if min(width, height) < 6:
+        return '', {'reason': 'crop_too_small', 'size': [width, height]}
+    if width * height > 1000000:
+        return '', {'reason': 'crop_too_large', 'size': [width, height]}
+    crop = image.crop((x1, y1, x2 + 1, y2 + 1))
+    pix = crop.load()
+    # 灰度 0～255，低于 150 视为前景；原图为浅色背景时的保守取值。
+    mask = [[pix[x, y] < 150 for x in range(width)] for y in range(height)]
+
+    def correlation(values):
+        n = len(values)
+        mx, my = (n - 1) / 2, sum(values) / n
+        numerator = sum((i - mx) * (v - my) for i, v in enumerate(values))
+        dx = sum((i - mx) ** 2 for i in range(n))
+        dy = sum((v - my) ** 2 for v in values)
+        return numerator / math.sqrt(dx * dy) if dx and dy else None
+
+    def percentile20(values):
+        values = sorted(values)
+        at = .2 * (len(values) - 1)
+        lo, hi = math.floor(at), math.ceil(at)
+        return values[lo] * (hi - at) + values[hi] * (at - lo) if lo != hi else values[lo]
+
+    tests, pairs = [], []
+    for axis in ('H', 'V'):
+        # 水平扫描统计每列黑色像素；竖直扫描转置后按同样方式处理。
+        matrix = mask if axis == 'H' else [list(column) for column in zip(*mask)]
+        cross, length = len(matrix), len(matrix[0])
+        profile = [sum(row[i] for row in matrix) for i in range(length)]
+        nonzero = [v for v in profile if v]
+        if not nonzero:
+            continue
+        peak, baseline = max(profile), percentile20(nonzero)
+        # 截面计数单位为像素；取非零截面第 20 百分位估计线宽，额外排除峰值的 12%。
+        # 比例来自本批样例的保守调试；增大可抑制噪声，但会漏掉较小箭头。
+        threshold = max(2., baseline + max(1., peak * .12))
+        runs, start = [], None
+        for i, selected in enumerate([v >= threshold for v in profile] + [False]):
+            if selected and start is None:
+                start = i
+            elif not selected and start is not None:
+                runs.append((start, i))
+                start = None
+        heads = []
+        for lo, hi in runs:
+            values, span = profile[lo:hi], hi - lo
+            if span < max(3, int(length * .12)) or max(values) - min(values) < 1:
+                continue
+            corr = correlation(values)
+            # 相关系数范围 [-1,1]；绝对值至少 0.58 才视为可辨的截面渐变。
+            # 提高该阈值可降低噪声误判，也会使模糊箭头更容易留空。
+            if corr is None or abs(corr) < .58:
+                continue
+            occupied_rows = [j for j, row in enumerate(matrix) if any(row[lo:hi])]
+            if not occupied_rows:
+                continue
+            area = span * (occupied_rows[-1] - occupied_rows[0] + 1)
+            density = sum(values) / area
+            # 空心轮廓不能按实心三角判向；低于 0.49 不输出单向。
+            if density < .49:
+                continue
+            score = abs(corr) * (max(values) - min(values)) / peak * density
+            # 综合分数无量纲，0.18 为本批样例的保守下限；弱峰值留空。
+            if score >= .18:
+                heads.append({'range': [lo, hi], 'correlation': corr,
+                              'density': density, 'score': score})
+        if len(runs) == 2 and length >= cross * 1.4:
+            (a1, b1), (a2, b2) = runs
+            if b1 - a1 >= 3 and b2 - a2 >= 3 and a2 - b1 >= 2:
+                r1, r2 = correlation(profile[a1:b1]), correlation(profile[a2:b2])
+                densities = []
+                for lo, hi in runs:
+                    occupied = [j for j, row in enumerate(matrix) if any(row[lo:hi])]
+                    area = (hi - lo) * (occupied[-1] - occupied[0] + 1) if occupied else 0
+                    densities.append(sum(profile[lo:hi]) / area if area else 0)
+                # 两端均须有实心区域、相反的截面趋势及相近峰高；避免双向退化为单向。
+                if (r1 is not None and r2 is not None and r1 >= .4 and r2 <= -.2
+                        and min(densities) >= .49
+                        and min(max(profile[a1:b1]), max(profile[a2:b2])) >= peak * .65):
+                    pairs.append({'axis': axis, 'ranges': [[a1, b1], [a2, b2]],
+                                  'correlations': [r1, r2], 'densities': densities})
+            # 两个明显峰值不能仅凭其中一侧判断为单向。
+            continue
+        if heads:
+            tests.append({'axis': axis, 'heads': heads,
+                          'score': max(h['score'] for h in heads)})
+    if len(pairs) == 1:
+        return 'IO', {'reason': 'two_opposing_filled_heads', **pairs[0]}
+    if len(pairs) > 1:
+        return '', {'reason': 'multiple_axes_with_head_pairs', 'candidates': pairs}
+
+    # 低分辨率双箭头的单个尖端可能仅有两列像素；两侧同时满足渐变和面积条件才接受。
+    small_pairs = []
+    for axis in ('H', 'V'):
+        matrix = mask if axis == 'H' else [list(column) for column in zip(*mask)]
+        cross, length = len(matrix), len(matrix[0])
+        if not (12 <= length <= 32 and length >= cross * 1.4):
+            continue
+        profile = [sum(row[i] for row in matrix) for i in range(length)]
+        nonzero = [v for v in profile if v]
+        if len(nonzero) < 5:
+            continue
+        peak, baseline = max(profile), percentile20(nonzero)
+        threshold = max(2., baseline + max(1., peak * .12))
+        runs, start = [], None
+        for i, selected in enumerate([v >= threshold for v in profile] + [False]):
+            if selected and start is None:
+                start = i
+            elif not selected and start is not None:
+                runs.append((start, i))
+                start = None
+        if len(runs) != 2:
+            continue
+        (a1, b1), (a2, b2) = runs
+        if b1 - a1 < 2 or b2 - a2 < 2 or a2 - b1 < 2:
+            continue
+        r1 = correlation(profile[max(0, a1 - 2):b1])
+        r2 = correlation(profile[a2:min(length, b2 + 2)])
+        if (r1 is None or r2 is None or r1 < .4 or r2 > -.4
+                or min(max(profile[a1:b1]), max(profile[a2:b2])) < peak * .65):
+            continue
+        densities = []
+        for lo, hi in runs:
+            occupied = [j for j, row in enumerate(matrix) if any(row[lo:hi])]
+            area = (hi - lo) * (occupied[-1] - occupied[0] + 1) if occupied else 0
+            densities.append(sum(profile[lo:hi]) / area if area else 0)
+        if min(densities) >= .49:
+            small_pairs.append({'axis': axis, 'ranges': [[a1, b1], [a2, b2]],
+                                'correlations': [r1, r2], 'densities': densities})
+    if len(small_pairs) == 1:
+        return 'IO', {'reason': 'small_opposing_filled_heads', **small_pairs[0]}
+    if small_pairs:
+        return '', {'reason': 'multiple_axes_with_head_pairs', 'candidates': small_pairs}
+    # 单向判断仍要求短边至少 7 像素，避免单个像素左右波动改变方向。
+    if min(width, height) < 7:
+        return '', {'reason': 'crop_too_small', 'size': [width, height]}
+
+    def narrow_head_fallback():
+        """用连续笔画和宽度衰减识别截面噪声较大的单向实心箭头。
+
+        两轴最长连续墨迹长度必须相差至少 25%，且截面只能有一个主要峰；
+        此分支不适用于双峰、文字主导的框或方向无法区分的图形。
+        """
+        def longest(values):
+            best = current = 0
+            for value in values:
+                current = current + 1 if value else 0
+                best = max(best, current)
+            return best
+        hrun = max(longest(row) for row in mask)
+        vrun = max(longest(col) for col in zip(*mask))
+        if max(hrun, vrun) < 6 or max(hrun, vrun) < min(hrun, vrun) * 1.25:
+            return '', None
+        axis = 'H' if hrun > vrun else 'V'
+        matrix = mask if axis == 'H' else [list(column) for column in zip(*mask)]
+        cross, length = len(matrix), len(matrix[0])
+        if length < cross * .65:
+            return '', None
+        profile = [sum(row[i] for row in matrix) for i in range(length)]
+        nonzero = [v for v in profile if v]
+        if len(nonzero) < 6:
+            return '', None
+        peak, baseline = max(profile), percentile20(nonzero)
+        threshold = max(2., baseline + max(1., peak * .12))
+        runs, start = [], None
+        for i, selected in enumerate([v >= threshold for v in profile] + [False]):
+            if selected and start is None:
+                start = i
+            elif not selected and start is not None:
+                runs.append((start, i))
+                start = None
+        if len(runs) != 1 or peak / cross < .4:
+            return '', None
+        peak_index = profile.index(peak)
+        first = next(i for i, v in enumerate(profile) if v)
+        last = max(i for i, v in enumerate(profile) if v)
+        positive = peak_index < (first + last) / 2
+        values = profile[peak_index:last + 1] if positive else profile[first:peak_index + 1]
+        if len(values) < 5 or max(values) - min(values) < 3:
+            return '', None
+        corr = correlation(values)
+        if corr is None or abs(corr) < .72 or (corr > 0) == positive:
+            return '', None
+        result = ('right' if positive else 'left') if axis == 'H' else ('down' if positive else 'up')
+        return result, {'reason': 'filled_head_stroke_fallback', 'axis': axis,
+                        'correlation': corr, 'horizontal_run': hrun, 'vertical_run': vrun}
+
+    def hollow_head_fallback():
+        """识别封闭空心端点的单侧尖头；对称菱形及残缺轮廓不判方向。"""
+        if width * height > 40000:
+            return '', None
+        seen, holes = set(), []
+        for y in range(height):
+            for x in range(width):
+                if mask[y][x] or (x, y) in seen:
+                    continue
+                queue, pixels, touches_edge = deque([(x, y)]), [], False
+                seen.add((x, y))
+                while queue:
+                    px, py = queue.popleft()
+                    pixels.append((px, py))
+                    touches_edge |= px == 0 or py == 0 or px == width - 1 or py == height - 1
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nx, ny = px + dx, py + dy
+                        if (0 <= nx < width and 0 <= ny < height and not mask[ny][nx]
+                                and (nx, ny) not in seen):
+                            seen.add((nx, ny))
+                            queue.append((nx, ny))
+                if not touches_edge and len(pixels) >= width * height * .15:
+                    holes.append(pixels)
+        if len(holes) != 1:
+            return '', None
+        choices = []
+        for axis in ('H', 'V'):
+            points = holes[0] if axis == 'H' else [(y, x) for x, y in holes[0]]
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            length, cross = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+            if length < cross * 1.2 or cross < 6:
+                continue
+            rows = defaultdict(list)
+            for px, py in points:
+                rows[py].append(px)
+            spans = [(min(rows[y]), max(rows[y])) for y in sorted(rows)]
+            quarter = max(1, len(spans) // 4)
+            edge = spans[:quarter] + spans[-quarter:]
+            middle = spans[len(spans) // 3:len(spans) - len(spans) // 3]
+            left = sum(x[0] for x in edge) / len(edge) - sum(x[0] for x in middle) / len(middle)
+            right = sum(x[1] for x in middle) / len(middle) - sum(x[1] for x in edge) / len(edge)
+            threshold = max(2., cross * .15)
+            if right >= threshold and right > max(1., left * 3):
+                choices.append(('right' if axis == 'H' else 'down', axis, left, right))
+            elif left >= threshold and left > max(1., right * 3):
+                choices.append(('left' if axis == 'H' else 'up', axis, left, right))
+        if len(choices) != 1:
+            return '', None
+        direction, axis, left, right = choices[0]
+        return direction, {'reason': 'enclosed_hollow_single_tip', 'axis': axis,
+                           'negative_tip_extent': left, 'positive_tip_extent': right}
+
+    tests.sort(key=lambda v: -v['score'])
+    if not tests:
+        direction, evidence = narrow_head_fallback()
+        if direction:
+            return direction, evidence
+        direction, evidence = hollow_head_fallback()
+        if direction:
+            return direction, evidence
+        return '', {'reason': 'no_reliable_filled_head'}
+    if len(tests) > 1 and tests[1]['score'] > tests[0]['score'] * .8:
+        direction, evidence = narrow_head_fallback()
+        if direction:
+            return direction, evidence
+        direction, evidence = hollow_head_fallback()
+        if direction:
+            return direction, evidence
+        return '', {'reason': 'ambiguous_axis', 'candidates': tests}
+    best = tests[0]
+    if len(best['heads']) != 1:
+        return '', {'reason': 'ambiguous_heads', 'candidates': tests}
+    head = best['heads'][0]
+    negative = head['correlation'] > 0
+    direction = ('left' if negative else 'right') if best['axis'] == 'H' else ('up' if negative else 'down')
+    return direction, {'reason': 'filled_head_profile', 'axis': best['axis'], **head}
+
+
+def load_arrow_source_image(source_path):
+    """读取同图 original 目录中唯一原图；缺图或依赖不可用时方向留空。"""
+    original_dir = Path(source_path).parent / 'original'
+    candidates = sorted(p for p in original_dir.glob('*_original.*')
+                        if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'))
+    if len(candidates) != 1:
+        return None, {'reason': 'original_image_missing_or_ambiguous', 'candidates': len(candidates)}
+    try:
+        from PIL import Image
+        with Image.open(candidates[0]) as image:
+            return image.convert('L'), {'reason': 'loaded', 'path': str(candidates[0]),
+                                       'sha256': digest(candidates[0])}
+    except (ImportError, OSError, ValueError) as exc:
+        return None, {'reason': 'original_image_read_failed', 'error_type': type(exc).__name__}
+
 # 中文类型与组织位号只负责序列化，不能据此前缀推断器件真实电气功能。
 TYPE_MAP = {
     'chip': ('IC芯片(核心器件)', 'U'), 'resistor': ('电阻', 'R'),
@@ -571,7 +868,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261116.v13',
+             'conversion_rules_version': '20261116.v14',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -585,7 +882,9 @@ def convert(source_path):
              'component_mapping': [], 'terminal_mapping': [], 'node_mapping': [],
              'evidenced_contact_mappings': [], 'rejected_contact_evidence': [],
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
-             'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判类；arrow 依据源物理网络名称转为无引脚网络名称，方向暂空',
+             'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判类；arrow 依据源物理网络名称转为无引脚网络名称，可靠方向写入 value',
+             'arrow_direction_policy': '根据同图原始像素框内实心或封闭空心尖头判断左右上下及双向；证据不足留空，不使用导线接触侧猜测箭头尖端',
+             'arrow_direction_mappings': [],
              'chip_pin_coordinate_policy': '仅用冻结接触/anchor_point、源引脚关系的 OCR 框投射检测边框；不重新运行 CV 或引脚匹配',
              'ground_orientation_policy': '接地单引脚中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'ground_orientation_mappings': [],
@@ -607,6 +906,11 @@ def convert(source_path):
     endpoint_relabels = {c['id']: name for c in source['components']
                          if (name := endpoint_network_name(c)) is not None}
     arrow_names = arrow_network_names(source)
+    if arrow_names:
+        arrow_image, arrow_image_info = load_arrow_source_image(source_path)
+    else:
+        arrow_image, arrow_image_info = None, {'reason': 'no_arrows'}
+    audit['arrow_direction_image'] = arrow_image_info
     arrow_counts = Counter(v['name'] for v in arrow_names.values())
     # 箭头同名时使用后缀区分引用，value 始终保留最终文本，不改变物理连接。
     occupied = label_names | explicit_refs | set(endpoint_relabels.values()) | set(arrow_counts)
@@ -662,8 +966,12 @@ def convert(source_path):
         attrs = c.get('text_attributes', [])
         if c['id'] in arrow_names:
             info, ref = arrow_names[c['id']], arrow_refs[c['id']]
+            arrow_direction, direction_evidence = arrow_direction_from_image(arrow_image, c['bbox'])
+            audit['arrow_direction_mappings'].append({'source_id': c['id'], 'ref': ref,
+                'source_bbox': c['bbox'], 'direction': arrow_direction, 'evidence': direction_evidence})
+            value = info['name'] + (f'({arrow_direction})' if arrow_direction else '')
             # 网络名称无引脚；内部锚点仍来自源箭头接触，维持原路径与连通关系。
-            obj = add_component(ref, '网络名称', info['name'], c['bbox'], direction='')
+            obj = add_component(ref, '网络名称', value, c['bbox'], direction='')
             obj['position'] = []
             source_pins = c.get('pins', [])
             contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
