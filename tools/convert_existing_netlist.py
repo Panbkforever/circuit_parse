@@ -688,14 +688,15 @@ def _segments_intersect(a, b, c, d):
 
 
 def choose_source_gap_bridge(start, end, allowed_branch_ids, branch_paths,
-                             branch_bounds, max_gap_px=MAX_SOURCE_GAP_PX):
+                             branch_bounds, max_gap_px=MAX_SOURCE_GAP_PX,
+                             crossing_exemption=None):
     """为已证明属于同一源顶点的线端选择短正交衔接。
 
     输入线端、当前顶点半边分区内的原分支 ID 和所有接受的原分支几何；
     输出包含首尾的点列及拒绝原因。距离使用原图像素欧氏距离，默认上限
-    5 像素；只排除该源顶点分区所属分支，其余分支即使属于同一全局网络
-    也视为障碍，从而保留不导通交叉的不同分区。两种最短正交折线均与
-    其他分支相交时拒绝，不更改原网表或原有线段。
+    5 像素；只排除该源顶点分区所属分支。明确的不导通交叉点可提供
+    其他分区的分支及交叉区域，仅在候选线完全位于该区域时豁免这些分支；
+    其他碰撞仍拒绝，不更改原网表或原有线段。
     """
     start, end = point(start), point(end)
     if start == end:
@@ -712,12 +713,17 @@ def choose_source_gap_bridge(start, end, allowed_branch_ids, branch_paths,
         if candidate not in candidates:
             candidates.append(candidate)
     for candidate in candidates:
+        # 仅允许交叉点检测区域内的衔接穿过已确认的其他分区。
+        region = crossing_exemption.get('region') if crossing_exemption else None
+        inside = bool(region) and all(region[0] <= p[0] <= region[2]
+                                      and region[1] <= p[1] <= region[3] for p in candidate)
+        exempt = crossing_exemption['other_branch_ids'] if inside else set()
         blocked = False
         for p, q in zip(candidate, candidate[1:]):
             xlo, xhi = sorted((p[0], q[0]))
             ylo, yhi = sorted((p[1], q[1]))
             for bid, path in branch_paths.items():
-                if bid in allowed_branch_ids:
+                if bid in allowed_branch_ids or bid in exempt:
                     continue
                 bx1, by1, bx2, by2 = branch_bounds[bid]
                 if bx2 < xlo or bx1 > xhi or by2 < ylo or by1 > yhi:
@@ -869,14 +875,14 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261121.v15',
+             'conversion_rules_version': '20261121.v16',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
              'route_format': 'axis_route.unit_steps_preserved.v5',
              'receiver_compatibility': '未验证接收程序；主网表连接仅含 start、end、route；核查用的精确线迹保存在 connection_geometry',
              'reference_policy': '有 id 时 connections 使用 id 或 id.number；否则使用 ref 或 ref.number；ref/value 保留原文',
-             'empty_route_policy': '同位引用允许空路径；源分区内短间隙超过阈值或与其他分区几何冲突时保留空路径并记录原因',
+             'empty_route_policy': '同位引用允许空路径；短间隙超限或与未经豁免的分区几何冲突时保留空路径并记录原因',
              'electrical_network_policy': '只导出物理线路；不按同名文本或地符号自动合网',
              'source_nets': source.get('nets', []), 'source_ground_references': source.get('ground_references', []),
              'source_crossings': source.get('wire_geometry', {}).get('crossings', []),
@@ -1454,10 +1460,48 @@ def convert(source_path):
     audit['source_gap_bridge_policy'] = {
         'max_distance_px': MAX_SOURCE_GAP_PX,
         'metric': '原图像素欧氏距离',
-        'constraint': '仅同一源半边分区或已验证源顶点，不与其他已接受分支相交',
+        'constraint': '仅同一源半边分区或已验证源顶点；明确不导通交叉的检测区域内可穿过该交叉其他分区，其余分支仍禁止相交',
         'other_geometry_scope': '冻结结果中的已接受分支；不覆盖未保存的原图像素',
     }
     audit['source_gap_bridges'] = []
+    crossings_by_node = defaultdict(list)
+    for crossing in geom.get('crossings', []):
+        if crossing.get('electrically_connected_at_crossing') is False:
+            crossings_by_node[crossing.get('source_node_id')].append(crossing)
+
+    def crossing_exemption_for(key):
+        """核实正式交叉记录与调试半边分区一致，返回限定在检测区域的豁免。"""
+        if key[0] != 'node':
+            return None
+        node = nodes[key[1]]
+        crossings = crossings_by_node.get(key[1], [])
+        groups = node.get('partition') or []
+        region = node.get('region') or []
+        if node.get('state') != 'crossover' or len(crossings) != 1 or len(groups) < 2 or not region:
+            return None
+        if crossings[0].get('point') is None or point(crossings[0]['point']) != point(node['center']):
+            return None
+        if key[2] >= len(groups) or any(not group for group in groups):
+            return None
+        # 每个分区的全部分支必须进入正式网表，且各分区各自对应唯一物理网络。
+        # 两分区可以经其他路径属于同一网络，但本交叉处仍须遵守源结果的不导通分区。
+        group_nets = []
+        for group in groups:
+            if any(bid not in accepted for bid in group):
+                return None
+            ids = {accepted[bid]['physical_net_id'] for bid in group}
+            if len(ids) != 1:
+                return None
+            group_nets.append(next(iter(ids)))
+        declared = [part.get('physical_net_id') for part in crossings[0].get('partitions', [])]
+        if (not all(isinstance(net, str) and net for net in group_nets + declared)
+                or sorted(group_nets) != sorted(declared)):
+            return None
+        coords = [point(p) for p in region]
+        box = (min(p[0] for p in coords), min(p[1] for p in coords),
+               max(p[0] for p in coords), max(p[1] for p in coords))
+        return {'node_id': key[1], 'region': box, 'physical_net_id': group_nets[key[2]],
+                'other_branch_ids': {bid for i, group in enumerate(groups) if i != key[2] for bid in group}}
 
     def emit_path(start, end, traversal):
         paths, provenance = [], []
@@ -1488,8 +1532,9 @@ def convert(source_path):
             nonlocal failure
             if failure or a == b:
                 return
+            exemption = crossing_exemption_for(key)
             candidate, reason = choose_source_gap_bridge(
-                a, b, allowed_at_vertex(key), branch_paths, branch_bounds)
+                a, b, allowed_at_vertex(key), branch_paths, branch_bounds, crossing_exemption=exemption)
             if candidate is None:
                 failure = {'reason': reason, 'kind': kind, 'source_vertex': list(key),
                            'from': xy(a), 'to': xy(b),
@@ -1499,7 +1544,13 @@ def convert(source_path):
             bridges.append({'kind': kind, 'source_vertex': list(key),
                             'from': xy(a), 'to': xy(b),
                             'distance_px': math.dist(a, b),
-                            'points': list(map(xy, candidate))})
+                            'points': list(map(xy, candidate)),
+                            'crossing_exemption': ({'node_id': exemption['node_id'],
+                                'region': list(exemption['region']), 'physical_net_id': exemption['physical_net_id'],
+                                'other_branch_ids': sorted(exemption['other_branch_ids'])}
+                                if exemption and all(exemption['region'][0] <= p[0] <= exemption['region'][2]
+                                    and exemption['region'][1] <= p[1] <= exemption['region'][3] for p in candidate)
+                                else None)})
 
         first_vertex = traversal_vertex(traversal[0], True)
         if start not in anchors or end not in anchors:
