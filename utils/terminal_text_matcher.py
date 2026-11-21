@@ -159,6 +159,9 @@ class TerminalTextMatcher:
                 # 已有名称不接收竞争名称，但允许相邻对齐的电压说明独立附着。
                 if any(a.get('role') == 'terminal_name' and a.get('content')
                        for a in assigned.get('text_attributes', [])):
+                    # 箭头的直接文本归属最多一条；已有名称时不能再补绑第二条文本。
+                    if assigned.get('category') == 'arrow':
+                        return None
                     if not self._voltage_qualifier(_text(record)):
                         return None
                     bound_context = self._bound_name_context(record, assigned)
@@ -312,6 +315,7 @@ class TerminalTextMatcher:
             matrix[i, j] = row['best_group'][0]['cost']
         assignments = dict(zip(*linear_sum_assignment(matrix))) if accepted_rows else {}
         annotations = []
+        bound_supplements = []
         for i, (row, record) in enumerate(accepted_rows):
             j = assignments[i]
             if j >= len(resources) or matrix[i, j] >= self.acceptance_cost:
@@ -319,6 +323,16 @@ class TerminalTextMatcher:
                 continue
             best = row['best_group'][0]
             content, box = _text(record), _box(record)
+            # 已有端点名称旁的电压说明归属于同一个器件；不再创建重复的端点说明。
+            # 保留原始文本记录供组装器补充绑定和追溯，不修改输入或网络成员。
+            if best.get('bound_text_context'):
+                from copy import deepcopy
+                bound_supplements.append({'component_id': best['bound_text_context']['component_id'],
+                    'terminal_id': best['terminal_id'], 'net_id': best['net_id'],
+                    'text_record': deepcopy(record), 'geometry_cost': best['cost']})
+                row.update(status='matched', reason='bound_terminal_voltage_supplement',
+                           bound_component_id=best['bound_text_context']['component_id'])
+                continue
             identity = repr((box, content)).encode('utf-8')
             annotation = {'id': 'TA'+hashlib.sha256(identity).hexdigest()[:16], 'text': content,
                           'bbox': list(box), 'role': 'terminal_label', 'terminal_id': best['terminal_id'],
@@ -332,16 +346,6 @@ class TerminalTextMatcher:
             if record.get('source_text_members'):
                 from copy import deepcopy
                 annotation['source_text_members']=deepcopy(record['source_text_members'])
-            if best.get('bound_text_context'):
-                from copy import deepcopy
-                bound = deepcopy(best['bound_text_context'])
-                bound_box = bound['bbox']
-                annotation.update(role='terminal_note', text=bound['text']+' '+content,
-                    bbox=[min(box[0], bound_box[0]), min(box[1], bound_box[1]),
-                          max(box[2], bound_box[2]), max(box[3], bound_box[3])],
-                    source_text_members=[bound, {'text': content, 'bbox': list(box),
-                        'original_text_index': record.get('original_text_index')}])
-                annotation['source_text_members'].sort(key=lambda member: (member['bbox'][1], member['bbox'][0]))
             row.update(status='matched', reason='geometry_supported', annotation_id=annotation['id'])
         # A nearby supply qualifier and a port name can be two OCR lines of
         # one label (e.g. a voltage/source line above an Input line). Keep the
@@ -373,6 +377,7 @@ class TerminalTextMatcher:
             annotation['method']='adjacent_supply_qualifier_same_terminal'
             row.update(status='matched',reason='adjacent_supply_qualifier_same_terminal',annotation_id=annotation['id'])
         return annotations, {'algorithm': 'unowned_text_terminal_assignment', 'rows': rows,
+                             'bound_text_supplements': bound_supplements,
                              'matched_count': sum(row['status']=='matched' for row in rows),
                              'unmatched_count': sum(row['status']!='matched' for row in rows),
                              'network_members_changed': False,

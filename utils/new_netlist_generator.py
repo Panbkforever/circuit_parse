@@ -92,6 +92,47 @@ class NewNetlistGenerator:
                                    'parsed_attributes': deepcopy(text.get('parsed_attributes', {}))})
         return result
 
+    @staticmethod
+    def _apply_terminal_text_bindings(result, supplements):
+        """把几何确认的电压说明绑定到已有端点器件，并从未归属列表移除。"""
+        components = {c['id']: c for c in result.get('components', [])}
+        terminals = {t['id']: t for t in result.get('terminals', [])}
+        bound_keys = set()
+        for item in supplements:
+            component = components.get(item['component_id'])
+            terminal = terminals.get(item['terminal_id'])
+            if not component or not terminal or terminal.get('component_id') != component['id']:
+                raise ValueError('端点补充文本引用的器件与端点不一致')
+            text = deepcopy(item['text_record'])
+            content = str(text.get('text', '')).strip()
+            coord = text.get('coord', text.get('bbox'))
+            if not content or not isinstance(coord, (list, tuple)) or len(coord) != 4:
+                raise ValueError('端点补充文本缺少原文或坐标')
+            key = (tuple(map(float, coord)), content)
+            if key in bound_keys:
+                continue
+            bound_keys.add(key)
+            # 已选中归属后移除空归属状态；原文、原框和原始文本索引继续保留。
+            for field in ('owner_id', 'processing_status', 'exclude_from_semantic_binding',
+                          'decision_reason', 'ambiguous', 'candidates', 'null_score', 'decision_audit'):
+                text.pop(field, None)
+            text.update(star_role='attribute', star_roles=['attribute'],
+                        text_parts=[{'text': content, 'role': 'attribute', 'span': [0, len(content)]}],
+                        binding_rule='terminal_voltage_supplement', bound_terminal_id=item['terminal_id'])
+            start = len(component.get('matched_texts', []))
+            component.setdefault('matched_texts', []).append(text)
+            attrs = NewNetlistGenerator._attributes([text])
+            for attr in attrs:
+                attr['source_text_index'] = start
+            component.setdefault('text_attributes', []).extend(attrs)
+        def source_key(text):
+            coord = text.get('coord', text.get('bbox'))
+            if not isinstance(coord, (list, tuple)) or len(coord) != 4:
+                return None
+            return tuple(map(float, coord)), str(text.get('text', '')).strip()
+        result['explanatory_texts'] = [t for t in result.get('explanatory_texts', [])
+                                       if source_key(t) not in bound_keys]
+
     def _link_chip_contacts(self, component, pins, contacts, issues):
         """按上游侧别及文字行位置匹配真实接触点，不使用旧几何编号。
 
@@ -491,7 +532,7 @@ class NewNetlistGenerator:
         components = result['components']
         topology_objects = result['topology_objects']
         # 前阶段空归属不等于永远禁止显示；在真实导线端点上补充有几何依据的标注。
-        # 独立保存关系，不回写器件绑定，不生成虚构器件/引脚，不改变任何网络成员。
+        # 已绑定名称旁的电压说明补入同一器件；其余标注独立保存，不改变网络成员。
         from .terminal_text_matcher import TerminalTextMatcher
         from .drawing_ports import closed_port_texts
         state_label_boxes={tuple(b) for r in result['topology_input_evidence'].get('excluded_drawing_annotations',[])
@@ -500,6 +541,8 @@ class NewNetlistGenerator:
                     if tuple(t.get('coord',t.get('bbox',[]))) not in state_label_boxes]
         result['terminal_annotations'], result['terminal_text_diagnostics'] = TerminalTextMatcher().match(
             result, closed_port_texts(result, port_texts))
+        self._apply_terminal_text_bindings(result,
+            result['terminal_text_diagnostics'].get('bound_text_supplements', []))
         result['external_ports'] = []
         for port in topology.get('drawing_ports', []):
             tid=f'T{int(port["terminal_id"]):05d}';net_id=f'N{int(port["net_id"]):05d}'
