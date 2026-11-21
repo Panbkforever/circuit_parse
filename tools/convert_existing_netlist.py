@@ -875,13 +875,13 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261121.v16',
+             'conversion_rules_version': '20261121.v17',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
              'route_format': 'axis_route.unit_steps_preserved.v5',
              'receiver_compatibility': '未验证接收程序；主网表连接仅含 start、end、route；核查用的精确线迹保存在 connection_geometry',
-             'reference_policy': '有 id 时 connections 使用 id 或 id.number；否则使用 ref 或 ref.number；ref/value 保留原文',
+             'reference_policy': '同名 ref 使用唯一数字后缀；connections 使用 ref 或 ref.number；value 保留原文',
              'empty_route_policy': '同位引用允许空路径；短间隙超限或与未经豁免的分区几何冲突时保留空路径并记录原因',
              'electrical_network_policy': '只导出物理线路；不按同名文本或地符号自动合网',
              'source_nets': source.get('nets', []), 'source_ground_references': source.get('ground_references', []),
@@ -903,7 +903,7 @@ def convert(source_path):
     components, connections = [], []
     refs, counts = set(), Counter()
     anchors, pin_map, component_map = {}, {}, {}
-    # 所有文本名称提前预留，防止自动生成位号碰撞；不能改变网络名称原文来消解冲突。
+    # 所有源名称提前预留，后缀引用不能占用其他对象的原名称；value 保留原文。
     label_counts = Counter(a.get('text') for a in source.get('terminal_annotations', [])
                            if a.get('text') and text_symbol_type(a['text'])[0] == '网络名称')
     label_names = set(label_counts)
@@ -938,12 +938,13 @@ def convert(source_path):
         if c['id'] in arrow_names:
             continue
         if c['id'] in endpoint_relabels:
-            # 每个源对象预留一个目标引用；同名对象由独立 ID 区分。
+            # 每个源对象预留一个目标引用；同名对象由 ref 后缀区分。
             reference_counts[endpoint_relabels[c['id']]] += 1
         else:
             names = {str(a['content']) for a in c.get('text_attributes', []) if a.get('role') == 'reference' and a.get('content')}
             reference_counts.update(names)
     reserved = label_names | explicit_refs | set(endpoint_relabels.values()) | set(arrow_refs.values())
+    duplicate_suffixes = Counter()
     debug_components = {c['id']: c for c in debug.get('components', [])}
     direction_source_terminals = {t['id']: t for t in source.get('terminals', [])}
     direction_debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
@@ -960,12 +961,17 @@ def convert(source_path):
             raise ValueError(f'{ref} 缺少包围框')
         if not all(math.isfinite(float(v)) for v in bbox) or bbox[0] > bbox[2] or bbox[1] > bbox[3]:
             raise ValueError(f'{ref} 包围框无效')
+        if reference_counts[ref] > 1:
+            base = ref
+            # 保留所有重复对象，跳过源名称及已有引用，防止名称本身含后缀时发生覆盖。
+            while True:
+                duplicate_suffixes[base] += 1
+                ref = f'{base}_{duplicate_suffixes[base]}'
+                if ref not in refs and ref not in reserved:
+                    break
         refs.add(ref)
         obj = {'ref': ref, 'type': typ, 'value': value, 'direction': direction,
                'pins': pins or [], 'position': list(bbox)}
-        if reference_counts[ref] > 1:
-            obj['id'] = generated('OBJ')
-            refs.add(obj['id'])
         components.append(obj)
         return obj
 
@@ -1003,7 +1009,7 @@ def convert(source_path):
             # 一个源对象仅生成一个目标对象；所有源引脚映射有记录，不按接触数复制器件。
             name = endpoint_relabels[c['id']]
             obj = add_component(name, '网络名称', name, c['bbox'])
-            endpoint = obj.get('id', name)
+            endpoint = obj['ref']
             source_pins = c.get('pins', [])
             contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
             coords = list(dict.fromkeys(point(q['point']) for q in contacts if q.get('point') is not None))
@@ -1017,7 +1023,7 @@ def convert(source_path):
             component_map[c['id']] = endpoint
             entry = {'source_id': c['id'], 'source_category': c['category'],
                      'source_pin_ids': [pin['id'] for pin in source_pins],
-                     'source_text_attributes': attrs, 'ref': name, 'id': obj.get('id'),
+                     'source_text_attributes': attrs, 'ref': obj['ref'], 'original_ref': name,
                      'connection_reference': endpoint, 'type': '网络名称', 'source_contacts': contacts}
             audit['endpoint_reclassifications'].append(entry)
             audit['component_mapping'].append({**entry, 'ref_source': 'bound_endpoint_text'})
@@ -1047,10 +1053,11 @@ def convert(source_path):
                 bbox = [min(b[0] for b in text_boxes), min(b[1] for b in text_boxes),
                         max(b[2] for b in text_boxes), max(b[3] for b in text_boxes)]
         obj = add_component(ref, typ, value, bbox)
-        endpoint_ref = obj.get('id', ref)
+        original_ref, ref = ref, obj['ref']
+        endpoint_ref = ref
         component_map[c['id']] = endpoint_ref
-        audit['component_mapping'].append({'source_id': c['id'], 'ref': ref,
-                                            'ref_source': 'bound_reference' if names and prefix != '#PWR' else 'generated', 'id': obj.get('id'), 'connection_reference': endpoint_ref,
+        audit['component_mapping'].append({'source_id': c['id'], 'ref': ref, 'original_ref': original_ref,
+                                            'ref_source': 'bound_reference' if names and prefix != '#PWR' else 'generated', 'connection_reference': endpoint_ref,
                                             'source_category': c['category'], 'source_text_attributes': attrs})
         source_pins = list(c.get('pins', []))
         required = 2 if c['category'] in FIXED_TWO_PIN else 1 if c['category'] in SINGLE_PIN else None
@@ -1287,10 +1294,11 @@ def convert(source_path):
         pins = [] if typ == '网络名称' else [
             {'number': '1', 'name': '', 'pole': '', 'sequence': '', 'position': '', 'x_y': []}]
         obj = add_component(ref, typ, text, a.get('bbox'), pins=pins)
-        endpoint = obj.get('id', ref) + ('.1' if pins else '')
+        original_ref, ref = ref, obj['ref']
+        endpoint = ref + ('.1' if pins else '')
         anchors[endpoint] = coord
         labels_by_tid[tid].append(endpoint)
-        audit['label_mapping'].append({'source_annotation': a, 'ref': ref, 'id': obj.get('id'),
+        audit['label_mapping'].append({'source_annotation': a, 'ref': ref, 'original_ref': original_ref,
                                        'type': typ, 'classification_rule': rule,
                                        'connection_reference': endpoint, 'anchor': xy(coord)})
 
@@ -1678,7 +1686,7 @@ def convert(source_path):
                          'count': len(audit['semantic_route_geometry']),
                          'detail': '部分已有连接无法安全输出线路，保留空 route 与原分支，需人工核查'})
     if any(v>1 for v in reference_counts.values()):
-        warnings.append({'type':'duplicate_refs_use_ids', 'names':{k:v for k,v in reference_counts.items() if v>1}, 'detail':'用户已允许增加独立 id；连线使用 id，ref/value 保留原文，不自动合网'})
+        warnings.append({'type':'duplicate_refs_use_suffixes', 'names':{k:v for k,v in reference_counts.items() if v>1}, 'detail':'同名对象 ref 使用不冲突的数字后缀；value 保留原文，不自动合网'})
     if source.get('nets') and any(len(n.get('physical_net_ids',[]))>1 for n in source['nets']):
         warnings.append({'type': 'electrical_merge_requires_receiver_policy', 'detail': '分开的同名地保持物理分离；源电气归并保存在 source_nets'})
     audit['anchors'] = {name:xy(p) for name,p in anchors.items()}
