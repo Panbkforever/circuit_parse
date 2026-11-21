@@ -22,6 +22,7 @@ POWER_KEYWORDS = {
 GND_KEYWORDS = {'GND', 'GNDA', 'GNDD', 'AGND', 'DGND', 'VSS', 'AVSS'}
 ENDPOINT_CATEGORIES = frozenset({'Circle', 'T-shape'})
 FIXED_TWO_PIN = frozenset({'resistor', 'capacitor', 'inductor', 'zener_diode', 'fuse', 'mov', 'motor'})
+SPATIAL_TWO_PIN = FIXED_TWO_PIN | {'diode'}
 SINGLE_PIN = frozenset({'ground', 'Circle', 'T-shape'})
 
 # 电压单位必须出现；支持 to、~、～ 范围、括号及右端缺省的 12V ~。
@@ -868,7 +869,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261116.v14',
+             'conversion_rules_version': '20261121.v15',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -890,7 +891,7 @@ def convert(source_path):
              'ground_orientation_mappings': [],
              'circle_power_orientation_policy': 'Circle 和 T-shape 电源中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'circle_power_orientation_mappings': [],
-             'pin_number_policy': '保留明确印刷号，缺号分配未占用正整数；sequence 仅保存明确印刷号',
+             'pin_number_policy': '普通双脚按接触点左上为1、右下为2；其他类别保留明确印刷号，缺号分配未占用正整数；sequence 保存明确印刷号',
              'excluded_raw_branches': [],
              'unresolved_terminals': []}
     components, connections = [], []
@@ -1055,12 +1056,34 @@ def convert(source_path):
             while len(source_pins) < required:
                 source_pins.append({'number': None, 'number_kind': 'unknown', 'contacts': [],
                                     '_placeholder': True})
+        spatial_numbers = {}
+        if c['category'] in SPATIAL_TWO_PIN and len(source_pins) == 2:
+            # 双脚器件按原图像素接触点分配端点号：横向从左到右，纵向从上到下。
+            # 两点必须各自唯一且主轴明确；缺点或对角线平局不虚构侧别。
+            pin_points = []
+            for source_pin in source_pins:
+                points = list(dict.fromkeys(point(q['point']) for q in source_pin.get('contacts', [])
+                                            if q.get('point') is not None))
+                pin_points.append(points[0] if len(points) == 1 else None)
+            if all(q is not None for q in pin_points):
+                dx = abs(pin_points[0][0] - pin_points[1][0])
+                dy = abs(pin_points[0][1] - pin_points[1][1])
+                if dx != dy:
+                    axis = 0 if dx > dy else 1
+                    order = sorted(range(2), key=lambda i: pin_points[i][axis])
+                    spatial_numbers = {id(source_pins[i]): str(rank) for rank, i in enumerate(order, 1)}
+            if not spatial_numbers:
+                warnings.append({'type': 'ordinary_pin_side_unresolved', 'component_id': c['id'],
+                                 'points': [xy(q) if q is not None else [] for q in pin_points],
+                                 'detail': '缺少唯一接触点或横纵偏移相等，无法确定左右或上下；沿用原编号规则'})
         used = {str(p['number']) for p in c.get('pins', [])
                 if p.get('number') is not None and p.get('number_kind') == 'upstream'}
         emitted, side_items, next_number = set(), defaultdict(list), 1
         for p in source_pins:
             printed = p.get('number') is not None and p.get('number_kind') == 'upstream'
-            if printed:
+            if spatial_numbers:
+                number = spatial_numbers[id(p)]
+            elif printed:
                 number = str(p['number'])
             else:
                 while str(next_number) in used:
@@ -1078,7 +1101,7 @@ def convert(source_path):
             coord = ps[0] if ps else None
             pole = p.get('pole') or ''
             target_pin = {'number': number, 'name': str(p.get('name') or ''), 'pole': str(pole),
-                          'sequence': number if printed else '', 'position': '', 'x_y': []}
+                          'sequence': str(p['number']) if printed else '', 'position': '', 'x_y': []}
             obj['pins'].append(target_pin)
             endpoint = f'{endpoint_ref}.{number}'
             if not p.get('_placeholder'):
