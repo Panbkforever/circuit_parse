@@ -555,6 +555,56 @@ def endpoint_power_ground_side(coord, bbox, contacts, component_id, pin_id,
     return sides.pop(), 'source_wire_tangent'
 
 
+def network_endpoint_wire_axis(component, source_terminals, debug_terminals, physical_nets,
+                               debug_nodes, debug_branches):
+    """用源网络名称唯一端点附近的导线切向，返回 H/V 和可追溯依据。
+
+    接触点须属于该对象及其物理网络，并对应唯一终端节点和同一源分支；
+    分叉、多接触、缺少分支或方向不明确时保留 NULL，不按框形状猜测。
+    """
+    pins = component.get('pins', [])
+    if len(pins) != 1 or len(pins[0].get('contacts', [])) != 1:
+        return 'NULL', {'reason': 'missing_or_multiple_contacts'}
+    pin = pins[0]
+    contact = pin['contacts'][0]
+    tid = contact.get('terminal_id')
+    source = source_terminals.get(tid, {})
+    debug = debug_terminals.get(tid, {})
+    wire = debug.get('source_terminal') or {}
+    if contact.get('point') is None or source.get('point') is None or wire.get('point') is None:
+        return 'NULL', {'reason': 'missing_contact_point', 'terminal_id': tid}
+    coord = point(contact['point'])
+    if (source.get('component_id') != component['id'] or source.get('pin_id') != pin.get('id')
+            or debug.get('component_id') != component['id'] or debug.get('pin_id') != pin.get('id')
+            or point(source['point']) != coord or point(wire['point']) != coord):
+        return 'NULL', {'reason': 'wire_terminal_mismatch', 'terminal_id': tid}
+    net_id, branch_id, node_id = source.get('physical_net_id'), wire.get('branch_id'), wire.get('node_id')
+    group, node, branch = physical_nets.get(net_id, {}), debug_nodes.get(node_id, {}), debug_branches.get(branch_id, {})
+    path = branch.get('path') or []
+    if (not net_id or debug.get('physical_net_id') != net_id or tid not in group.get('terminal_ids', [])
+            or not any(p.get('branch_id') == branch_id for p in group.get('paths', []))
+            or node.get('state') != 'terminal' or node.get('half_edges') != [branch_id]
+            or node_id not in (branch.get('start_node'), branch.get('end_node'))
+            or len(path) < 2 or coord not in (point(path[0]), point(path[-1]))):
+        return 'NULL', {'reason': 'wire_branch_unverified', 'terminal_id': tid,
+                        'physical_net_id': net_id, 'branch_id': branch_id, 'node_id': node_id}
+    tangent = wire.get('tangent')
+    if not isinstance(tangent, (list, tuple)) or len(tangent) != 2:
+        return 'NULL', {'reason': 'wire_tangent_missing', 'terminal_id': tid}
+    try:
+        tx, ty = map(float, tangent)
+    except (TypeError, ValueError):
+        return 'NULL', {'reason': 'wire_tangent_invalid', 'terminal_id': tid}
+    length = math.hypot(tx, ty)
+    # 无量纲轴向占比至少 0.9（约偏离主轴 25.8 度以内）；斜线和零向量留空。
+    # 保守阈值避免接近对角线时被微小噪声翻转；严格程度可按实际数据调整。
+    if not math.isfinite(length) or length == 0 or max(abs(tx), abs(ty)) / length < 0.9:
+        return 'NULL', {'reason': 'wire_tangent_ambiguous', 'terminal_id': tid}
+    return ('H' if abs(tx) > abs(ty) else 'V'), {
+        'reason': 'source_wire_tangent', 'terminal_id': tid, 'physical_net_id': net_id,
+        'branch_id': branch_id, 'node_id': node_id, 'point': xy(coord), 'tangent': [tx, ty]}
+
+
 def load(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
@@ -875,7 +925,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261125.v18',
+             'conversion_rules_version': '20261125.v19',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -949,6 +999,8 @@ def convert(source_path):
     direction_source_terminals = {t['id']: t for t in source.get('terminals', [])}
     direction_debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
     direction_physical_nets = {n['id']: n for n in (source.get('wire_geometry') or {}).get('physical_nets', [])}
+    direction_debug_nodes = {n['id']: n for n in debug.get('junction_nodes', [])}
+    direction_debug_branches = {b['id']: b for b in debug.get('wire_branches', [])}
     def generated(prefix):
         while True:
             counts[prefix] += 1
@@ -1013,8 +1065,13 @@ def convert(source_path):
         if c['id'] in endpoint_relabels:
             # 一个源对象仅生成一个目标对象；所有源引脚映射有记录，不按接触数复制器件。
             name = endpoint_relabels[c['id']]
-            obj = add_component(name, '网络名称', name, c['bbox'])
+            axis, axis_evidence = network_endpoint_wire_axis(
+                c, direction_source_terminals, direction_debug_terminals, direction_physical_nets,
+                direction_debug_nodes, direction_debug_branches)
+            obj = add_component(name, '网络名称', name, c['bbox'], direction=axis)
             endpoint = obj['ref']
+            audit.setdefault('network_name_orientation_mappings', []).append({
+                'source_id': c['id'], 'ref': endpoint, 'direction': axis, 'evidence': axis_evidence})
             source_pins = c.get('pins', [])
             contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
             coords = list(dict.fromkeys(point(q['point']) for q in contacts if q.get('point') is not None))
