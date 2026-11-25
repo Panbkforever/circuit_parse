@@ -875,7 +875,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261121.v17',
+             'conversion_rules_version': '20261125.v18',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -890,7 +890,7 @@ def convert(source_path):
              'evidenced_contact_mappings': [], 'rejected_contact_evidence': [],
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
              'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判类；arrow 依据源物理网络名称转为无引脚网络名称，可靠方向写入 value',
-             'arrow_direction_policy': '根据同图原始像素框内实心或封闭空心尖头判断左右上下及双向；证据不足留空，不使用导线接触侧猜测箭头尖端',
+             'arrow_direction_policy': '原图尖头判断左右上下及双向写入 value；可靠轴向写入 direction，position 保存源箭头框；证据不足时方向留空',
              'arrow_direction_mappings': [],
              'chip_pin_coordinate_policy': '仅用冻结接触/anchor_point、源引脚关系的 OCR 框投射检测边框；不重新运行 CV 或引脚匹配',
              'ground_orientation_policy': '接地单引脚中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
@@ -980,12 +980,17 @@ def convert(source_path):
         if c['id'] in arrow_names:
             info, ref = arrow_names[c['id']], arrow_refs[c['id']]
             arrow_direction, direction_evidence = arrow_direction_from_image(arrow_image, c['bbox'])
+            # direction 表达箭头的水平/垂直轴向；双向箭头复用图形检测的轴向证据。
+            # 方向不可靠或双向缺少唯一轴向时保持空值，不从检测框长宽猜测。
+            axis = ('H' if arrow_direction in ('left', 'right') else
+                    'V' if arrow_direction in ('up', 'down') else
+                    direction_evidence.get('axis') if arrow_direction == 'IO' else '')
+            axis = axis if axis in ('H', 'V') else ''
             audit['arrow_direction_mappings'].append({'source_id': c['id'], 'ref': ref,
-                'source_bbox': c['bbox'], 'direction': arrow_direction, 'evidence': direction_evidence})
+                'source_bbox': c['bbox'], 'direction': arrow_direction, 'axis': axis, 'evidence': direction_evidence})
             value = info['name'] + (f'({arrow_direction})' if arrow_direction else '')
             # 网络名称无引脚；内部锚点仍来自源箭头接触，维持原路径与连通关系。
-            obj = add_component(ref, '网络名称', value, c['bbox'], direction='')
-            obj['position'] = []
+            obj = add_component(ref, '网络名称', value, c['bbox'], direction=axis)
             source_pins = c.get('pins', [])
             contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
             coords = list(dict.fromkeys(point(q['point']) for q in contacts if q.get('point') is not None))
