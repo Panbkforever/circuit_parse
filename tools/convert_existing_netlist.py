@@ -567,6 +567,13 @@ def network_endpoint_wire_axis(component, source_terminals, debug_terminals, phy
         return 'NULL', {'reason': 'missing_or_multiple_contacts'}
     pin = pins[0]
     contact = pin['contacts'][0]
+    return terminal_wire_axis(contact, component['id'], pin.get('id'), source_terminals,
+                              debug_terminals, physical_nets, debug_nodes, debug_branches)
+
+
+def terminal_wire_axis(contact, component_id, pin_id, source_terminals, debug_terminals,
+                       physical_nets, debug_nodes, debug_branches):
+    """验证源终端和唯一导线分支的一致性，依据端点切向返回 H/V 或未知。"""
     tid = contact.get('terminal_id')
     source = source_terminals.get(tid, {})
     debug = debug_terminals.get(tid, {})
@@ -574,8 +581,8 @@ def network_endpoint_wire_axis(component, source_terminals, debug_terminals, phy
     if contact.get('point') is None or source.get('point') is None or wire.get('point') is None:
         return 'NULL', {'reason': 'missing_contact_point', 'terminal_id': tid}
     coord = point(contact['point'])
-    if (source.get('component_id') != component['id'] or source.get('pin_id') != pin.get('id')
-            or debug.get('component_id') != component['id'] or debug.get('pin_id') != pin.get('id')
+    if (source.get('component_id') != component_id or source.get('pin_id') != pin_id
+            or debug.get('component_id') != component_id or debug.get('pin_id') != pin_id
             or point(source['point']) != coord or point(wire['point']) != coord):
         return 'NULL', {'reason': 'wire_terminal_mismatch', 'terminal_id': tid}
     net_id, branch_id, node_id = source.get('physical_net_id'), wire.get('branch_id'), wire.get('node_id')
@@ -925,7 +932,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261125.v19',
+             'conversion_rules_version': '20261125.v20',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -1355,8 +1362,22 @@ def convert(source_path):
         ref = text if typ == '网络名称' else generated('#PWR')
         pins = [] if typ == '网络名称' else [
             {'number': '1', 'name': '', 'pole': '', 'sequence': '', 'position': '', 'x_y': []}]
-        obj = add_component(ref, typ, text, a.get('bbox'), pins=pins)
+        axis, axis_evidence = 'NULL', None
+        if typ == '网络名称':
+            # 标注沿用主终端的导线证据；终端可能属于器件，也可能是无器件自由端。
+            # 不使用文本框位置或整个网络的其他分支推断方向。
+            if a.get('net_id') != t.get('net_id'):
+                axis_evidence = {'reason': 'annotation_net_mismatch', 'terminal_id': tid}
+            else:
+                axis, axis_evidence = terminal_wire_axis(
+                    {'terminal_id': tid, 'point': t.get('point')}, t.get('component_id'), t.get('pin_id'),
+                    direction_source_terminals, direction_debug_terminals, direction_physical_nets,
+                    direction_debug_nodes, direction_debug_branches)
+        obj = add_component(ref, typ, text, a.get('bbox'), pins=pins, direction=axis)
         original_ref, ref = ref, obj['ref']
+        if typ == '网络名称':
+            audit.setdefault('network_annotation_orientation_mappings', []).append({
+                'source_annotation_id': a.get('id'), 'ref': ref, 'direction': axis, 'evidence': axis_evidence})
         endpoint = ref + ('.1' if pins else '')
         anchors[endpoint] = coord
         labels_by_tid[tid].append(endpoint)
