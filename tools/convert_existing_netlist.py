@@ -62,6 +62,180 @@ def endpoint_network_name(component):
     return ' '.join(texts)
 
 
+# 原图像素容差：允许直线骨架相对起始轴线偏移 2 像素及局部回退 2 像素。
+# 用于兼容栅格抖动，不补线、不移动端点；超过此范围的折线不能作为直线候选。
+STRAIGHT_ENDPOINT_JITTER_PX = 2
+
+
+def straight_chip_pin_candidates(source, debug, terminal, candidates):
+    """从无文本端点沿源半边分区直行，返回可直达的芯片引脚及分支证据。
+
+    只用于同一物理网络存在多个芯片引脚时的选择。输入为源终端和候选引脚，
+    输出按候选索引保存的源分支路径；不按目标编号、距离或同名电气网络选取。
+    分叉允许沿直线继续，不跨交叉分区；缺少一致的源节点证据时返回空集合。
+    """
+    physical = terminal.get('physical_net_id')
+    nets = {n['id']: n for n in (source.get('wire_geometry') or {}).get('physical_nets', [])}
+    net = nets.get(physical, {})
+    branch_ids = {p['branch_id'] for p in net.get('paths', [])}
+    branches = {b['id']: b for b in debug.get('wire_branches', [])}
+    nodes = {n['id']: n for n in debug.get('junction_nodes', [])}
+    debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
+    partitions = {}
+    for node in nodes.values():
+        groups = deepcopy(node.get('partition') or [])
+        covered = {bid for group in groups for bid in group}
+        groups.extend([bid] for bid in node.get('half_edges', []) if bid not in covered)
+        for index, group in enumerate(groups):
+            for bid in group:
+                key = (node['id'], bid)
+                if key in partitions:
+                    return {}
+                partitions[key] = (node['id'], index)
+
+    def terminal_vertex(t):
+        frozen = debug_terminals.get(t['id'], {})
+        wire = frozen.get('source_terminal') or {}
+        bid, nid = wire.get('branch_id'), wire.get('node_id')
+        branch = branches.get(bid, {})
+        path = branch.get('path') or []
+        if (t.get('physical_net_id') != physical or frozen.get('physical_net_id') != physical
+                or t['id'] not in net.get('terminal_ids', []) or bid not in branch_ids
+                or any(frozen.get(k) != t.get(k) for k in ('component_id', 'pin_id', 'point'))
+                or wire.get('point') != t.get('point') or len(path) < 2
+                or nid not in (branch.get('start_node'), branch.get('end_node'))
+                or point(t['point']) != point(path[0 if nid == branch.get('start_node') else -1])):
+            return None
+        return partitions.get((nid, bid))
+
+    start = terminal_vertex(terminal)
+    wire = debug_terminals.get(terminal['id'], {}).get('source_terminal') or {}
+    tangent = wire.get('tangent')
+    if start is None or not isinstance(tangent, (list, tuple)) or len(tangent) != 2:
+        return {}
+    tx, ty = map(float, tangent)
+    length = math.hypot(tx, ty)
+    if not math.isfinite(length) or length == 0 or max(abs(tx), abs(ty)) / length < 0.9:
+        return {}
+    axis = 0 if abs(tx) > abs(ty) else 1
+    sign = 1 if (tx, ty)[axis] > 0 else -1
+    origin, tolerance = point(terminal['point']), STRAIGHT_ENDPOINT_JITTER_PX
+    adjacency = defaultdict(list)
+    for bid in sorted(branch_ids):
+        branch = branches.get(bid, {})
+        ends = [partitions.get((branch.get(k), bid)) for k in ('start_node', 'end_node')]
+        path = list(map(point, branch.get('path', [])))
+        if None in ends or not path:
+            continue
+        for reverse in (False, True):
+            points = path[::-1] if reverse else path
+            a, b = ends[::-1] if reverse else ends
+            points = [point(nodes[a[0]]['center']), *points, point(nodes[b[0]]['center'])]
+            progress = [(p[axis] - origin[axis]) * sign for p in points]
+            if (any(abs(p[1-axis] - origin[1-axis]) > tolerance for p in points)
+                    or min(progress) < -tolerance):
+                continue
+            furthest = progress[0]
+            for value in progress[1:]:
+                if value < furthest - tolerance:
+                    break
+                furthest = max(furthest, value)
+            else:
+                adjacency[a].append((b, bid))
+
+    previous, queue = {start: None}, deque([start])
+    while queue:
+        key = queue.popleft()
+        for neighbour, bid in adjacency[key]:
+            if neighbour not in previous:
+                previous[neighbour] = (key, bid)
+                queue.append(neighbour)
+    found = {}
+    for index, candidate in enumerate(candidates):
+        for t in candidate['terminals']:
+            key = terminal_vertex(t)
+            if key not in previous:
+                continue
+            path, cursor = [], key
+            while previous[cursor] is not None:
+                cursor, bid = previous[cursor]
+                path.append(bid)
+            found[index] = path[::-1]
+            break
+    return found
+
+
+def unnamed_endpoint_network_names(source, debug):
+    """将无文本 Circle/T-shape 命名为源芯片引脚名称，缺名称用明确上游编号。
+
+    单一芯片引脚直接继承；多个引脚只选沿原导线直线可达的唯一引脚。
+    不借用其他端点文本、不穿过器件、不跨物理网络；缺失或歧义统一 unknown。
+    """
+    components = {c['id']: c for c in source.get('components', [])}
+    terminals = {t['id']: t for t in source.get('terminals', [])}
+    groups = defaultdict(list)
+    for t in terminals.values():
+        if t.get('physical_net_id'):
+            groups[t['physical_net_id']].append(t)
+    result = {}
+    for cid, c in components.items():
+        if c.get('category') not in ENDPOINT_CATEGORIES or any(
+                str(a.get('content') or '').strip() for a in c.get('text_attributes', [])):
+            continue
+        info = {'name': 'unknown', 'basis': 'missing_or_ambiguous_contact', 'candidates': []}
+        result[cid] = info
+        pins = c.get('pins', [])
+        if len(pins) != 1 or len(pins[0].get('contacts', [])) != 1:
+            continue
+        contact = pins[0]['contacts'][0]
+        terminal = terminals.get(contact.get('terminal_id'), {})
+        if (terminal.get('component_id') != cid or terminal.get('pin_id') != pins[0].get('id')
+                or not terminal.get('physical_net_id') or terminal.get('point') != contact.get('point')):
+            continue
+        candidates = {}
+        for t in groups[terminal['physical_net_id']]:
+            chip = components.get(t.get('component_id'), {})
+            if chip.get('category') != 'chip':
+                continue
+            pin = next((p for p in chip.get('pins', []) if p.get('id') == t.get('pin_id')), None)
+            if pin is None or not any(q.get('terminal_id') == t['id'] and q.get('point') == t['point']
+                                      for q in pin.get('contacts', [])):
+                continue
+            key = (chip['id'], pin['id'])
+            if key not in candidates:
+                candidates[key] = {'component_id': chip['id'], 'pin_id': pin['id'],
+                    'name': str(pin.get('name') or '').strip(), 'number': pin.get('number'),
+                    'number_kind': pin.get('number_kind'), 'terminals': []}
+            candidates[key]['terminals'].append(t)
+        candidates = list(candidates.values())
+        info.update({'physical_net_id': terminal['physical_net_id'], 'terminal_id': terminal['id'],
+                     'candidates': [{k: v for k, v in p.items() if k != 'terminals'} for p in candidates]})
+        if not candidates:
+            info['basis'] = 'no_connected_chip_pin'
+            continue
+        selected = 0
+        info['basis'] = 'single_chip_pin'
+        if len(candidates) > 1:
+            straight = straight_chip_pin_candidates(source, debug, terminal, candidates)
+            info.update({'straight_candidates': [{'candidate_index': i, 'branch_ids': bids}
+                                                 for i, bids in straight.items()],
+                         'straight_wire_jitter_px': STRAIGHT_ENDPOINT_JITTER_PX})
+            if len(straight) != 1:
+                info['basis'] = 'no_unique_straight_chip_pin'
+                continue
+            selected = next(iter(straight))
+            info['basis'] = 'straight_chip_pin'
+        pin = candidates[selected]
+        info['selected_pin'] = info['candidates'][selected]
+        if pin['name']:
+            info.update({'name': pin['name'], 'text_basis': 'pin_name'})
+        elif pin['number_kind'] == 'upstream' and pin['number'] is not None and str(pin['number']).strip():
+            info.update({'name': str(pin['number']).strip(), 'text_basis': 'upstream_pin_number'})
+        else:
+            info.update({'basis': 'selected_pin_has_no_name_or_upstream_number'})
+    return result
+
+
 def arrow_network_names(source):
     """按源物理网络获取箭头名称，不按同名文本合并网络。
 
@@ -932,7 +1106,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261125.v20',
+             'conversion_rules_version': '20261130.v21',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -946,7 +1120,8 @@ def convert(source_path):
              'component_mapping': [], 'terminal_mapping': [], 'node_mapping': [],
              'evidenced_contact_mappings': [], 'rejected_contact_evidence': [],
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
-             'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判类；arrow 依据源物理网络名称转为无引脚网络名称，可靠方向写入 value',
+             'endpoint_text_policy': 'Circle 与 T-shape 有文本按文本判类；无文本转网络名称，继承源芯片引脚名称或明确上游编号，多引脚选择唯一直线连接，否则 unknown；arrow 规则不变',
+             'unnamed_endpoint_name_mappings': [],
              'arrow_direction_policy': '原图尖头判断左右上下及双向写入 value；可靠轴向写入 direction，position 保存源箭头框；证据不足时方向留空',
              'arrow_direction_mappings': [],
              'chip_pin_coordinate_policy': '仅用冻结接触/anchor_point、源引脚关系的 OCR 框投射检测边框；不重新运行 CV 或引脚匹配',
@@ -969,6 +1144,8 @@ def convert(source_path):
     reference_counts = label_counts.copy()
     endpoint_relabels = {c['id']: name for c in source['components']
                          if (name := endpoint_network_name(c)) is not None}
+    unnamed_endpoint_names = unnamed_endpoint_network_names(source, debug)
+    endpoint_relabels.update({cid: info['name'] for cid, info in unnamed_endpoint_names.items()})
     arrow_names = arrow_network_names(source)
     if arrow_names:
         arrow_image, arrow_image_info = load_arrow_source_image(source_path)
@@ -1094,8 +1271,13 @@ def convert(source_path):
                      'source_pin_ids': [pin['id'] for pin in source_pins],
                      'source_text_attributes': attrs, 'ref': obj['ref'], 'original_ref': name,
                      'connection_reference': endpoint, 'type': '网络名称', 'source_contacts': contacts}
+            if c['id'] in unnamed_endpoint_names:
+                entry['name_resolution'] = unnamed_endpoint_names[c['id']]
+                audit['unnamed_endpoint_name_mappings'].append({
+                    'source_id': c['id'], 'ref': endpoint, **unnamed_endpoint_names[c['id']]})
             audit['endpoint_reclassifications'].append(entry)
-            audit['component_mapping'].append({**entry, 'ref_source': 'bound_endpoint_text'})
+            audit['component_mapping'].append({**entry, 'ref_source': (
+                'source_chip_pin_or_unknown' if c['id'] in unnamed_endpoint_names else 'bound_endpoint_text')})
             continue
         names = list(dict.fromkeys(str(a['content']) for a in attrs if a.get('role') == 'reference' and a.get('content')))
         if len(names) > 1:
