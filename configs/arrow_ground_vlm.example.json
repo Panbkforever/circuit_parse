@@ -1,0 +1,10 @@
+{
+  "api_key": "xxx",
+  "model": "qwen3-vl-plus",
+  "url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+  "crop_padding_ratio": 0.1,
+  "min_padding_px": 2,
+  "timeout_seconds": 45,
+  "min_image_side": 256,
+  "max_image_side": 768
+}

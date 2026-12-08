@@ -1,0 +1,130 @@
+# Python/cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local environments
+.venv/
+venv/
+env/
+site-packages/
+
+# System/IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Runtime outputs
+runs/
+output/
+outputs/
+results/
+logs/
+api_outputs/
+api_uploads/
+predict_res/
+image_extract/runs/
+image_extract/output/
+image_extract/outputs/
+image_extract/results/
+image_extract/logs/
+image_extract/api_outputs/
+image_extract/api_uploads/
+image_extract/predict_res/
+
+# Experiment outputs
+experiment/recognize/myMethod/
+experiment/LLM-as-a-Judge-all/results/
+image_extract/experiment/recognize/myMethod/
+image_extract/experiment/LLM-as-a-Judge-all/results/
+
+# Datasets / annotations / generated benchmark data
+dataset/
+imagesdetect/
+imagessegment/
+text_part/data/dataset/
+text_part/data/
+text_part/gliclass_logs/
+experiment/dataset_rerank/
+experiment/LLM-as-a-Judge/Kappa系数/
+image_extract/dataset/
+image_extract/imagesdetect/
+image_extract/imagessegment/
+image_extract/text_part/data/dataset/
+image_extract/text_part/data/
+image_extract/text_part/gliclass_logs/
+image_extract/experiment/dataset_rerank/
+image_extract/experiment/LLM-as-a-Judge/Kappa系数/
+
+# Model weights / trained artifacts
+weights/
+*/weights/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.pkl
+*.safetensors
+*.onnx
+*.pdmodel
+*.pdiparams
+*.cache
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+
+# Sample/media/data artifacts
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.npy
+*.csv
+fasttext_train.txt
+fasttext_val.txt
+to_predict.csv
+prediction_result.csv
+csv_prediction_result.csv
+
+# Local git backups
+.git_backup/
+
+# 本机数据、实验产物和本地敏感配置
+/Final/
+/Test_data/
+/Test_data_results*/
+/baseline/
+/FastText/dataset/
+/.codex_upload*/
+.ipynb_checkpoints/
+.env
+.env.*
+
+# 不同步数据、对照实验以及本地凭据
+/Ablation_study/
+/Comparison_study/
+/configs/arrow_ground_vlm.json
+!/configs/arrow_ground_vlm_references/
+!/configs/arrow_ground_vlm_references/*.png
+/FastText/fasttext_test.txt
+/evaluate/pegt_alignment_reference.json
+/evaluate/pegt_image_aliases.json
+
+# Secrets and local runtime files
+*.pem
+*.key
+*api_keys*.env
+*.log
+.git_legacy*/
