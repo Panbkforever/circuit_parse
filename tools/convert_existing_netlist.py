@@ -16,19 +16,25 @@ import unicodedata
 # 用户指定的完整关键词集合；按整条文本匹配，忽略大小写，不作子串推断。
 POWER_KEYWORDS = {
     'VDD', 'VCC', 'VCC3.3', 'VCC5', 'VDDIO', 'AVCC', 'DVCC', 'PWDN',
-    'OUT', 'VM', 'VS', 'VDC', 'ACL', 'ACN', 'VIN', 'VOUT', '+VOUT',
+    'VM', 'VS', 'VDC', 'ACL', 'ACN', 'VIN', 'VOUT', '+VOUT',
     'VBUS', 'SUPPLY', 'V+', '3V3', '5V', '12V', '3.3V', '1.8V',
 }
 GND_KEYWORDS = {'GND', 'GNDA', 'GNDD', 'AGND', 'DGND', 'VSS', 'AVSS'}
+POWER_TEXT_RULES = frozenset({'power_keyword', 'voltage_text', 'supply_text'})
 ENDPOINT_CATEGORIES = frozenset({'Circle', 'T-shape'})
 FIXED_TWO_PIN = frozenset({'resistor', 'capacitor', 'inductor', 'zener_diode', 'fuse', 'mov', 'motor'})
+SPATIAL_TWO_PIN = FIXED_TWO_PIN | {'diode'}
 SINGLE_PIN = frozenset({'ground', 'Circle', 'T-shape'})
 
-# 电压单位必须出现；支持 to、~、～ 范围、括号及右端缺省的 12V ~。
-# fullmatch 防止把 SIGNAL、OUT1 或带说明句的文本仅凭局部片段认作电源。
-_VOLTAGE_VALUE = r'[+-]?\s*(?:\d+(?:\.\d+)?|\.\d+)\s*V'
+# 数字后必须出现 V、VDC 或 ADC（按用户指定文本处理），单位忽略大小写。
+# 区间支持 -、to、~、～，左端可省略单位；保留单值和 12V ~ 的既有格式。
+# 完整匹配避免把带电压片段的任意说明文字误判为电源；supply 另按包含规则处理。
+_VOLTAGE_NUMBER = r'[+-]?\s*(?:\d+(?:\.\d+)?|\.\d+)'
+_VOLTAGE_UNIT = r'(?:VDC|ADC|V)'
+_VOLTAGE_VALUE = rf'{_VOLTAGE_NUMBER}\s*{_VOLTAGE_UNIT}'
 _VOLTAGE_TEXT = re.compile(
-    rf'{_VOLTAGE_VALUE}(?:\s*(?:to|~)\s*{_VOLTAGE_VALUE}|\s*~)?', re.IGNORECASE)
+    rf'(?:{_VOLTAGE_NUMBER}\s*(?:{_VOLTAGE_UNIT})?\s*(?:to|~|-)\s*{_VOLTAGE_VALUE}'
+    rf'|{_VOLTAGE_VALUE}(?:\s*~)?)', re.IGNORECASE)
 _DNI = re.compile(r'(?<![A-Za-z0-9_])DNI(?![A-Za-z0-9_])', re.IGNORECASE)
 
 
@@ -37,6 +43,8 @@ def endpoint_text_rule(text):
     normalized = unicodedata.normalize('NFKC', str(text)).strip().replace('−', '-')
     if normalized.startswith('(') and normalized.endswith(')'):
         normalized = normalized[1:-1].strip()
+    if 'SUPPLY' in normalized.upper():
+        return 'supply_text'
     if normalized.upper() in POWER_KEYWORDS:
         return 'power_keyword'
     if normalized.upper() in GND_KEYWORDS:
@@ -50,7 +58,7 @@ def endpoint_network_name(component):
     """Circle 或 T-shape 有文本且未命中电源/接地/电压时，转为网络名称。
 
     多条绑定文本沿用已有输出顺序，以空格连接；任一独立文本命中即保留原类型。
-    arrow 保持箭头，不再按端点规则改类。
+    arrow 使用独立的原网表名称继承规则，不走此处的端点判类。
     """
     if component.get('category') not in ENDPOINT_CATEGORIES:
         return None
@@ -61,6 +69,588 @@ def endpoint_network_name(component):
     return ' '.join(texts)
 
 # 中文类型与组织位号只负责序列化，不能据此前缀推断器件真实电气功能。
+STRAIGHT_ENDPOINT_JITTER_PX = 2
+ARROW_CATEGORIES = frozenset({'arrow', 'double_arrow'})
+
+
+def straight_chip_pin_candidates(source, debug, terminal, candidates):
+    """从无文本端点沿源半边分区直行，返回可直达的芯片引脚及分支证据。
+
+    只用于同一物理网络存在多个芯片引脚时的选择。输入为源终端和候选引脚，
+    输出按候选索引保存的源分支路径；不按目标编号、距离或同名电气网络选取。
+    分叉允许沿直线继续，不跨交叉分区；缺少一致的源节点证据时返回空集合。
+    """
+    physical = terminal.get('physical_net_id')
+    nets = {n['id']: n for n in (source.get('wire_geometry') or {}).get('physical_nets', [])}
+    net = nets.get(physical, {})
+    branch_ids = {p['branch_id'] for p in net.get('paths', [])}
+    branches = {b['id']: b for b in debug.get('wire_branches', [])}
+    nodes = {n['id']: n for n in debug.get('junction_nodes', [])}
+    debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
+    partitions = {}
+    for node in nodes.values():
+        groups = deepcopy(node.get('partition') or [])
+        covered = {bid for group in groups for bid in group}
+        groups.extend([bid] for bid in node.get('half_edges', []) if bid not in covered)
+        for index, group in enumerate(groups):
+            for bid in group:
+                key = (node['id'], bid)
+                if key in partitions:
+                    return {}
+                partitions[key] = (node['id'], index)
+
+    def terminal_vertex(t):
+        frozen = debug_terminals.get(t['id'], {})
+        wire = frozen.get('source_terminal') or {}
+        bid, nid = wire.get('branch_id'), wire.get('node_id')
+        branch = branches.get(bid, {})
+        path = branch.get('path') or []
+        if (t.get('physical_net_id') != physical or frozen.get('physical_net_id') != physical
+                or t['id'] not in net.get('terminal_ids', []) or bid not in branch_ids
+                or any(frozen.get(k) != t.get(k) for k in ('component_id', 'pin_id', 'point'))
+                or wire.get('point') != t.get('point') or len(path) < 2
+                or nid not in (branch.get('start_node'), branch.get('end_node'))
+                or point(t['point']) != point(path[0 if nid == branch.get('start_node') else -1])):
+            return None
+        return partitions.get((nid, bid))
+
+    start = terminal_vertex(terminal)
+    wire = debug_terminals.get(terminal['id'], {}).get('source_terminal') or {}
+    tangent = wire.get('tangent')
+    if start is None or not isinstance(tangent, (list, tuple)) or len(tangent) != 2:
+        return {}
+    tx, ty = map(float, tangent)
+    length = math.hypot(tx, ty)
+    if not math.isfinite(length) or length == 0 or max(abs(tx), abs(ty)) / length < 0.9:
+        return {}
+    axis = 0 if abs(tx) > abs(ty) else 1
+    sign = 1 if (tx, ty)[axis] > 0 else -1
+    origin, tolerance = point(terminal['point']), STRAIGHT_ENDPOINT_JITTER_PX
+    adjacency = defaultdict(list)
+    for bid in sorted(branch_ids):
+        branch = branches.get(bid, {})
+        ends = [partitions.get((branch.get(k), bid)) for k in ('start_node', 'end_node')]
+        path = list(map(point, branch.get('path', [])))
+        if None in ends or not path:
+            continue
+        for reverse in (False, True):
+            points = path[::-1] if reverse else path
+            a, b = ends[::-1] if reverse else ends
+            points = [point(nodes[a[0]]['center']), *points, point(nodes[b[0]]['center'])]
+            progress = [(p[axis] - origin[axis]) * sign for p in points]
+            if (any(abs(p[1-axis] - origin[1-axis]) > tolerance for p in points)
+                    or min(progress) < -tolerance):
+                continue
+            furthest = progress[0]
+            for value in progress[1:]:
+                if value < furthest - tolerance:
+                    break
+                furthest = max(furthest, value)
+            else:
+                adjacency[a].append((b, bid))
+
+    previous, queue = {start: None}, deque([start])
+    while queue:
+        key = queue.popleft()
+        for neighbour, bid in adjacency[key]:
+            if neighbour not in previous:
+                previous[neighbour] = (key, bid)
+                queue.append(neighbour)
+    found = {}
+    for index, candidate in enumerate(candidates):
+        for t in candidate['terminals']:
+            key = terminal_vertex(t)
+            if key not in previous:
+                continue
+            path, cursor = [], key
+            while previous[cursor] is not None:
+                cursor, bid = previous[cursor]
+                path.append(bid)
+            found[index] = path[::-1]
+            break
+    return found
+
+
+def unnamed_endpoint_network_names(source, debug):
+    """将无文本 Circle/T-shape 命名为源芯片引脚名称，缺名称用明确上游编号。
+
+    单一芯片引脚直接继承；多个引脚只选沿原导线直线可达的唯一引脚。
+    不借用其他端点文本、不穿过器件、不跨物理网络；缺失或歧义统一 unknown。
+    """
+    components = {c['id']: c for c in source.get('components', [])}
+    terminals = {t['id']: t for t in source.get('terminals', [])}
+    groups = defaultdict(list)
+    for t in terminals.values():
+        if t.get('physical_net_id'):
+            groups[t['physical_net_id']].append(t)
+    result = {}
+    for cid, c in components.items():
+        if c.get('category') not in ENDPOINT_CATEGORIES or any(
+                str(a.get('content') or '').strip() for a in c.get('text_attributes', [])):
+            continue
+        info = {'name': 'unknown', 'basis': 'missing_or_ambiguous_contact', 'candidates': []}
+        result[cid] = info
+        pins = c.get('pins', [])
+        if len(pins) != 1 or len(pins[0].get('contacts', [])) != 1:
+            continue
+        contact = pins[0]['contacts'][0]
+        terminal = terminals.get(contact.get('terminal_id'), {})
+        if (terminal.get('component_id') != cid or terminal.get('pin_id') != pins[0].get('id')
+                or not terminal.get('physical_net_id') or terminal.get('point') != contact.get('point')):
+            continue
+        candidates = {}
+        for t in groups[terminal['physical_net_id']]:
+            chip = components.get(t.get('component_id'), {})
+            if chip.get('category') != 'chip':
+                continue
+            pin = next((p for p in chip.get('pins', []) if p.get('id') == t.get('pin_id')), None)
+            if pin is None or not any(q.get('terminal_id') == t['id'] and q.get('point') == t['point']
+                                      for q in pin.get('contacts', [])):
+                continue
+            key = (chip['id'], pin['id'])
+            if key not in candidates:
+                candidates[key] = {'component_id': chip['id'], 'pin_id': pin['id'],
+                    'name': str(pin.get('name') or '').strip(), 'number': pin.get('number'),
+                    'number_kind': pin.get('number_kind'), 'terminals': []}
+            candidates[key]['terminals'].append(t)
+        candidates = list(candidates.values())
+        info.update({'physical_net_id': terminal['physical_net_id'], 'terminal_id': terminal['id'],
+                     'candidates': [{k: v for k, v in p.items() if k != 'terminals'} for p in candidates]})
+        if not candidates:
+            info['basis'] = 'no_connected_chip_pin'
+            continue
+        selected = 0
+        info['basis'] = 'single_chip_pin'
+        if len(candidates) > 1:
+            straight = straight_chip_pin_candidates(source, debug, terminal, candidates)
+            info.update({'straight_candidates': [{'candidate_index': i, 'branch_ids': bids}
+                                                 for i, bids in straight.items()],
+                         'straight_wire_jitter_px': STRAIGHT_ENDPOINT_JITTER_PX})
+            if len(straight) != 1:
+                info['basis'] = 'no_unique_straight_chip_pin'
+                continue
+            selected = next(iter(straight))
+            info['basis'] = 'straight_chip_pin'
+        pin = candidates[selected]
+        info['selected_pin'] = info['candidates'][selected]
+        if pin['name']:
+            info.update({'name': pin['name'], 'text_basis': 'pin_name'})
+        elif pin['number_kind'] == 'upstream' and pin['number'] is not None and str(pin['number']).strip():
+            info.update({'name': str(pin['number']).strip(), 'text_basis': 'upstream_pin_number'})
+        else:
+            info.update({'basis': 'selected_pin_has_no_name_or_upstream_number'})
+    return result
+
+
+def arrow_network_names(source):
+    """按源物理网络获取箭头名称，不按同名文本合并网络。
+
+    优先使用自身文本；缺文本时使用同一物理网络上唯一的其他箭头文本，
+    再使用唯一的芯片引脚名称或明确上游引脚号。缺失或候选冲突时返回
+    unknown，避免用电气归并网络、自动组织号或任意候选虚构名称。
+    """
+    components = {c['id']: c for c in source.get('components', [])}
+    arrows = {cid: c for cid, c in components.items() if c.get('category') in ARROW_CATEGORIES}
+    own = {cid: list(dict.fromkeys(str(a['content']).strip()
+                                   for a in c.get('text_attributes', [])
+                                   if a.get('content') and str(a['content']).strip()))
+           for cid, c in arrows.items()}
+    terminals = {t['id']: t for t in source.get('terminals', [])}
+    groups, arrow_groups = defaultdict(list), defaultdict(set)
+    for t in terminals.values():
+        physical = t.get('physical_net_id')
+        if not physical:
+            continue
+        groups[physical].append(t)
+        if t.get('component_id') in arrows:
+            arrow_groups[t['component_id']].add(physical)
+    result = {}
+    for cid, component in arrows.items():
+        if own[cid]:
+            result[cid] = {'name': ' '.join(own[cid]), 'basis': 'own_text'}
+            continue
+        others, chip_names = set(), set()
+        for physical in arrow_groups[cid]:
+            for t in groups[physical]:
+                other = t.get('component_id')
+                if other in arrows and other != cid and own[other]:
+                    others.add(' '.join(own[other]))
+                c = components.get(other, {})
+                if c.get('category') != 'chip':
+                    continue
+                pin = next((p for p in c.get('pins', []) if p.get('id') == t.get('pin_id')), None)
+                if not pin:
+                    continue
+                name = str(pin.get('name') or '').strip()
+                if not name and pin.get('number_kind') == 'upstream' and pin.get('number') is not None:
+                    name = str(pin['number']).strip()
+                if name:
+                    chip_names.add(name)
+        if len(others) == 1:
+            name, basis = next(iter(others)), 'other_arrow_text'
+        elif not others and len(chip_names) == 1:
+            name, basis = next(iter(chip_names)), 'chip_pin'
+        else:
+            name, basis = 'unknown', 'missing_or_ambiguous_source'
+        result[cid] = {'name': name, 'basis': basis, 'physical_net_ids': sorted(arrow_groups[cid]),
+                       'other_arrow_names': sorted(others), 'chip_pin_names': sorted(chip_names)}
+    return result
+
+
+def arrow_direction_from_image(image, bbox):
+    """分析箭头框内的原图形状，返回方向及可审计的判断依据。
+
+    bbox 与图像使用同一原图像素坐标；使用实心截面渐变或封闭空心尖头证据。
+    方向未知返回空串；纹理、对称菱形、低分辨率及轴向冲突不猜测。
+    阈值为已有结果中的保守经验值，不能替代新数据上的人工核验。
+    """
+    if image is None:
+        return '', {'reason': 'original_image_unavailable'}
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return '', {'reason': 'invalid_bbox'}
+    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(image.width - 1, x2), min(image.height - 1, y2)
+    width, height = x2 - x1 + 1, y2 - y1 + 1
+    # 短边少于 6 像素时无法可靠区分前景和线宽。
+    if min(width, height) < 6:
+        return '', {'reason': 'crop_too_small', 'size': [width, height]}
+    if width * height > 1000000:
+        return '', {'reason': 'crop_too_large', 'size': [width, height]}
+    crop = image.crop((x1, y1, x2 + 1, y2 + 1))
+    pix = crop.load()
+    # 灰度 0～255，低于 150 视为前景；原图为浅色背景时的保守取值。
+    mask = [[pix[x, y] < 150 for x in range(width)] for y in range(height)]
+
+    def correlation(values):
+        n = len(values)
+        mx, my = (n - 1) / 2, sum(values) / n
+        numerator = sum((i - mx) * (v - my) for i, v in enumerate(values))
+        dx = sum((i - mx) ** 2 for i in range(n))
+        dy = sum((v - my) ** 2 for v in values)
+        return numerator / math.sqrt(dx * dy) if dx and dy else None
+
+    def percentile20(values):
+        values = sorted(values)
+        at = .2 * (len(values) - 1)
+        lo, hi = math.floor(at), math.ceil(at)
+        return values[lo] * (hi - at) + values[hi] * (at - lo) if lo != hi else values[lo]
+
+    tests, pairs = [], []
+    for axis in ('H', 'V'):
+        # 水平扫描统计每列黑色像素；竖直扫描转置后按同样方式处理。
+        matrix = mask if axis == 'H' else [list(column) for column in zip(*mask)]
+        cross, length = len(matrix), len(matrix[0])
+        profile = [sum(row[i] for row in matrix) for i in range(length)]
+        nonzero = [v for v in profile if v]
+        if not nonzero:
+            continue
+        peak, baseline = max(profile), percentile20(nonzero)
+        # 截面计数单位为像素；取非零截面第 20 百分位估计线宽，额外排除峰值的 12%。
+        # 比例来自本批样例的保守调试；增大可抑制噪声，但会漏掉较小箭头。
+        threshold = max(2., baseline + max(1., peak * .12))
+        runs, start = [], None
+        for i, selected in enumerate([v >= threshold for v in profile] + [False]):
+            if selected and start is None:
+                start = i
+            elif not selected and start is not None:
+                runs.append((start, i))
+                start = None
+        heads = []
+        for lo, hi in runs:
+            values, span = profile[lo:hi], hi - lo
+            if span < max(3, int(length * .12)) or max(values) - min(values) < 1:
+                continue
+            corr = correlation(values)
+            # 相关系数范围 [-1,1]；绝对值至少 0.58 才视为可辨的截面渐变。
+            # 提高该阈值可降低噪声误判，也会使模糊箭头更容易留空。
+            if corr is None or abs(corr) < .58:
+                continue
+            occupied_rows = [j for j, row in enumerate(matrix) if any(row[lo:hi])]
+            if not occupied_rows:
+                continue
+            area = span * (occupied_rows[-1] - occupied_rows[0] + 1)
+            density = sum(values) / area
+            # 空心轮廓不能按实心三角判向；低于 0.49 不输出单向。
+            if density < .49:
+                continue
+            score = abs(corr) * (max(values) - min(values)) / peak * density
+            # 综合分数无量纲，0.18 为本批样例的保守下限；弱峰值留空。
+            if score >= .18:
+                heads.append({'range': [lo, hi], 'correlation': corr,
+                              'density': density, 'score': score})
+        if len(runs) == 2 and length >= cross * 1.4:
+            (a1, b1), (a2, b2) = runs
+            if b1 - a1 >= 3 and b2 - a2 >= 3 and a2 - b1 >= 2:
+                r1, r2 = correlation(profile[a1:b1]), correlation(profile[a2:b2])
+                densities = []
+                for lo, hi in runs:
+                    occupied = [j for j, row in enumerate(matrix) if any(row[lo:hi])]
+                    area = (hi - lo) * (occupied[-1] - occupied[0] + 1) if occupied else 0
+                    densities.append(sum(profile[lo:hi]) / area if area else 0)
+                # 两端均须有实心区域、相反的截面趋势及相近峰高；避免双向退化为单向。
+                if (r1 is not None and r2 is not None and r1 >= .4 and r2 <= -.2
+                        and min(densities) >= .49
+                        and min(max(profile[a1:b1]), max(profile[a2:b2])) >= peak * .65):
+                    pairs.append({'axis': axis, 'ranges': [[a1, b1], [a2, b2]],
+                                  'correlations': [r1, r2], 'densities': densities})
+            # 两个明显峰值不能仅凭其中一侧判断为单向。
+            continue
+        if heads:
+            tests.append({'axis': axis, 'heads': heads,
+                          'score': max(h['score'] for h in heads)})
+    if len(pairs) == 1:
+        return 'IO', {'reason': 'two_opposing_filled_heads', **pairs[0]}
+    if len(pairs) > 1:
+        return '', {'reason': 'multiple_axes_with_head_pairs', 'candidates': pairs}
+
+    # 低分辨率双箭头的单个尖端可能仅有两列像素；两侧同时满足渐变和面积条件才接受。
+    small_pairs = []
+    for axis in ('H', 'V'):
+        matrix = mask if axis == 'H' else [list(column) for column in zip(*mask)]
+        cross, length = len(matrix), len(matrix[0])
+        if not (12 <= length <= 32 and length >= cross * 1.4):
+            continue
+        profile = [sum(row[i] for row in matrix) for i in range(length)]
+        nonzero = [v for v in profile if v]
+        if len(nonzero) < 5:
+            continue
+        peak, baseline = max(profile), percentile20(nonzero)
+        threshold = max(2., baseline + max(1., peak * .12))
+        runs, start = [], None
+        for i, selected in enumerate([v >= threshold for v in profile] + [False]):
+            if selected and start is None:
+                start = i
+            elif not selected and start is not None:
+                runs.append((start, i))
+                start = None
+        if len(runs) != 2:
+            continue
+        (a1, b1), (a2, b2) = runs
+        if b1 - a1 < 2 or b2 - a2 < 2 or a2 - b1 < 2:
+            continue
+        r1 = correlation(profile[max(0, a1 - 2):b1])
+        r2 = correlation(profile[a2:min(length, b2 + 2)])
+        if (r1 is None or r2 is None or r1 < .4 or r2 > -.4
+                or min(max(profile[a1:b1]), max(profile[a2:b2])) < peak * .65):
+            continue
+        densities = []
+        for lo, hi in runs:
+            occupied = [j for j, row in enumerate(matrix) if any(row[lo:hi])]
+            area = (hi - lo) * (occupied[-1] - occupied[0] + 1) if occupied else 0
+            densities.append(sum(profile[lo:hi]) / area if area else 0)
+        if min(densities) >= .49:
+            small_pairs.append({'axis': axis, 'ranges': [[a1, b1], [a2, b2]],
+                                'correlations': [r1, r2], 'densities': densities})
+    if len(small_pairs) == 1:
+        return 'IO', {'reason': 'small_opposing_filled_heads', **small_pairs[0]}
+    if small_pairs:
+        return '', {'reason': 'multiple_axes_with_head_pairs', 'candidates': small_pairs}
+    # 单向判断仍要求短边至少 7 像素，避免单个像素左右波动改变方向。
+    if min(width, height) < 7:
+        return '', {'reason': 'crop_too_small', 'size': [width, height]}
+
+    def narrow_head_fallback():
+        """用连续笔画和宽度衰减识别截面噪声较大的单向实心箭头。
+
+        两轴最长连续墨迹长度必须相差至少 25%，且截面只能有一个主要峰；
+        此分支不适用于双峰、文字主导的框或方向无法区分的图形。
+        """
+        def longest(values):
+            best = current = 0
+            for value in values:
+                current = current + 1 if value else 0
+                best = max(best, current)
+            return best
+        hrun = max(longest(row) for row in mask)
+        vrun = max(longest(col) for col in zip(*mask))
+        if max(hrun, vrun) < 6 or max(hrun, vrun) < min(hrun, vrun) * 1.25:
+            return '', None
+        axis = 'H' if hrun > vrun else 'V'
+        matrix = mask if axis == 'H' else [list(column) for column in zip(*mask)]
+        cross, length = len(matrix), len(matrix[0])
+        if length < cross * .65:
+            return '', None
+        profile = [sum(row[i] for row in matrix) for i in range(length)]
+        nonzero = [v for v in profile if v]
+        if len(nonzero) < 6:
+            return '', None
+        peak, baseline = max(profile), percentile20(nonzero)
+        threshold = max(2., baseline + max(1., peak * .12))
+        runs, start = [], None
+        for i, selected in enumerate([v >= threshold for v in profile] + [False]):
+            if selected and start is None:
+                start = i
+            elif not selected and start is not None:
+                runs.append((start, i))
+                start = None
+        if len(runs) != 1 or peak / cross < .4:
+            return '', None
+        peak_index = profile.index(peak)
+        first = next(i for i, v in enumerate(profile) if v)
+        last = max(i for i, v in enumerate(profile) if v)
+        positive = peak_index < (first + last) / 2
+        values = profile[peak_index:last + 1] if positive else profile[first:peak_index + 1]
+        if len(values) < 5 or max(values) - min(values) < 3:
+            return '', None
+        corr = correlation(values)
+        if corr is None or abs(corr) < .72 or (corr > 0) == positive:
+            return '', None
+        result = ('right' if positive else 'left') if axis == 'H' else ('down' if positive else 'up')
+        return result, {'reason': 'filled_head_stroke_fallback', 'axis': axis,
+                        'correlation': corr, 'horizontal_run': hrun, 'vertical_run': vrun}
+
+    def hollow_head_fallback():
+        """识别封闭空心端点的单侧尖头；对称菱形及残缺轮廓不判方向。"""
+        if width * height > 40000:
+            return '', None
+        seen, holes = set(), []
+        for y in range(height):
+            for x in range(width):
+                if mask[y][x] or (x, y) in seen:
+                    continue
+                queue, pixels, touches_edge = deque([(x, y)]), [], False
+                seen.add((x, y))
+                while queue:
+                    px, py = queue.popleft()
+                    pixels.append((px, py))
+                    touches_edge |= px == 0 or py == 0 or px == width - 1 or py == height - 1
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nx, ny = px + dx, py + dy
+                        if (0 <= nx < width and 0 <= ny < height and not mask[ny][nx]
+                                and (nx, ny) not in seen):
+                            seen.add((nx, ny))
+                            queue.append((nx, ny))
+                if not touches_edge and len(pixels) >= width * height * .15:
+                    holes.append(pixels)
+        if len(holes) != 1:
+            return '', None
+        choices = []
+        for axis in ('H', 'V'):
+            points = holes[0] if axis == 'H' else [(y, x) for x, y in holes[0]]
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            length, cross = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+            if length < cross * 1.2 or cross < 6:
+                continue
+            rows = defaultdict(list)
+            for px, py in points:
+                rows[py].append(px)
+            spans = [(min(rows[y]), max(rows[y])) for y in sorted(rows)]
+            quarter = max(1, len(spans) // 4)
+            edge = spans[:quarter] + spans[-quarter:]
+            middle = spans[len(spans) // 3:len(spans) - len(spans) // 3]
+            left = sum(x[0] for x in edge) / len(edge) - sum(x[0] for x in middle) / len(middle)
+            right = sum(x[1] for x in middle) / len(middle) - sum(x[1] for x in edge) / len(edge)
+            threshold = max(2., cross * .15)
+            if right >= threshold and right > max(1., left * 3):
+                choices.append(('right' if axis == 'H' else 'down', axis, left, right))
+            elif left >= threshold and left > max(1., right * 3):
+                choices.append(('left' if axis == 'H' else 'up', axis, left, right))
+        if len(choices) != 1:
+            return '', None
+        direction, axis, left, right = choices[0]
+        return direction, {'reason': 'enclosed_hollow_single_tip', 'axis': axis,
+                           'negative_tip_extent': left, 'positive_tip_extent': right}
+
+    tests.sort(key=lambda v: -v['score'])
+    if not tests:
+        direction, evidence = narrow_head_fallback()
+        if direction:
+            return direction, evidence
+        direction, evidence = hollow_head_fallback()
+        if direction:
+            return direction, evidence
+        return '', {'reason': 'no_reliable_filled_head'}
+    if len(tests) > 1 and tests[1]['score'] > tests[0]['score'] * .8:
+        direction, evidence = narrow_head_fallback()
+        if direction:
+            return direction, evidence
+        direction, evidence = hollow_head_fallback()
+        if direction:
+            return direction, evidence
+        return '', {'reason': 'ambiguous_axis', 'candidates': tests}
+    best = tests[0]
+    if len(best['heads']) != 1:
+        return '', {'reason': 'ambiguous_heads', 'candidates': tests}
+    head = best['heads'][0]
+    negative = head['correlation'] > 0
+    direction = ('left' if negative else 'right') if best['axis'] == 'H' else ('up' if negative else 'down')
+    return direction, {'reason': 'filled_head_profile', 'axis': best['axis'], **head}
+
+
+def load_arrow_source_image(source_path):
+    """读取同图 original 目录中唯一原图；缺图或依赖不可用时方向留空。"""
+    original_dir = Path(source_path).parent / 'original'
+    candidates = sorted(p for p in original_dir.glob('*_original.*')
+                        if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'))
+    if len(candidates) != 1:
+        return None, {'reason': 'original_image_missing_or_ambiguous', 'candidates': len(candidates)}
+    try:
+        from PIL import Image
+        with Image.open(candidates[0]) as image:
+            return image.convert('L'), {'reason': 'loaded', 'path': str(candidates[0]),
+                                       'sha256': digest(candidates[0])}
+    except (ImportError, OSError, ValueError) as exc:
+        return None, {'reason': 'original_image_read_failed', 'error_type': type(exc).__name__}
+
+
+def network_endpoint_wire_axis(component, source_terminals, debug_terminals, physical_nets,
+                               debug_nodes, debug_branches):
+    """用源网络名称唯一端点附近的导线切向，返回 H/V 和可追溯依据。
+
+    接触点须属于该对象及其物理网络，并对应唯一终端节点和同一源分支；
+    分叉、多接触、缺少分支或方向不明确时保留 NULL，不按框形状猜测。
+    """
+    pins = component.get('pins', [])
+    if len(pins) != 1 or len(pins[0].get('contacts', [])) != 1:
+        return 'NULL', {'reason': 'missing_or_multiple_contacts'}
+    pin = pins[0]
+    contact = pin['contacts'][0]
+    return terminal_wire_axis(contact, component['id'], pin.get('id'), source_terminals,
+                              debug_terminals, physical_nets, debug_nodes, debug_branches)
+
+
+def terminal_wire_axis(contact, component_id, pin_id, source_terminals, debug_terminals,
+                       physical_nets, debug_nodes, debug_branches):
+    """验证源终端和唯一导线分支的一致性，依据端点切向返回 H/V 或未知。"""
+    tid = contact.get('terminal_id')
+    source = source_terminals.get(tid, {})
+    debug = debug_terminals.get(tid, {})
+    wire = debug.get('source_terminal') or {}
+    if contact.get('point') is None or source.get('point') is None or wire.get('point') is None:
+        return 'NULL', {'reason': 'missing_contact_point', 'terminal_id': tid}
+    coord = point(contact['point'])
+    if (source.get('component_id') != component_id or source.get('pin_id') != pin_id
+            or debug.get('component_id') != component_id or debug.get('pin_id') != pin_id
+            or point(source['point']) != coord or point(wire['point']) != coord):
+        return 'NULL', {'reason': 'wire_terminal_mismatch', 'terminal_id': tid}
+    net_id, branch_id, node_id = source.get('physical_net_id'), wire.get('branch_id'), wire.get('node_id')
+    group, node, branch = physical_nets.get(net_id, {}), debug_nodes.get(node_id, {}), debug_branches.get(branch_id, {})
+    path = branch.get('path') or []
+    if (not net_id or debug.get('physical_net_id') != net_id or tid not in group.get('terminal_ids', [])
+            or not any(p.get('branch_id') == branch_id for p in group.get('paths', []))
+            or node.get('state') != 'terminal' or node.get('half_edges') != [branch_id]
+            or node_id not in (branch.get('start_node'), branch.get('end_node'))
+            or len(path) < 2 or coord not in (point(path[0]), point(path[-1]))):
+        return 'NULL', {'reason': 'wire_branch_unverified', 'terminal_id': tid,
+                        'physical_net_id': net_id, 'branch_id': branch_id, 'node_id': node_id}
+    tangent = wire.get('tangent')
+    if not isinstance(tangent, (list, tuple)) or len(tangent) != 2:
+        return 'NULL', {'reason': 'wire_tangent_missing', 'terminal_id': tid}
+    try:
+        tx, ty = map(float, tangent)
+    except (TypeError, ValueError):
+        return 'NULL', {'reason': 'wire_tangent_invalid', 'terminal_id': tid}
+    length = math.hypot(tx, ty)
+    # 无量纲轴向占比至少 0.9（约偏离主轴 25.8 度以内）；斜线和零向量留空。
+    # 保守阈值避免接近对角线时被微小噪声翻转；严格程度可按实际数据调整。
+    if not math.isfinite(length) or length == 0 or max(abs(tx), abs(ty)) / length < 0.9:
+        return 'NULL', {'reason': 'wire_tangent_ambiguous', 'terminal_id': tid}
+    return ('H' if abs(tx) > abs(ty) else 'V'), {
+        'reason': 'source_wire_tangent', 'terminal_id': tid, 'physical_net_id': net_id,
+        'branch_id': branch_id, 'node_id': node_id, 'point': xy(coord), 'tangent': [tx, ty]}
+
+
 TYPE_MAP = {
     'chip': ('IC芯片(核心器件)', 'U'), 'resistor': ('电阻', 'R'),
     'capacitor': ('电容', 'C'), 'ground': ('接地符号', '#PWR'),
@@ -118,10 +708,10 @@ TYPE_MAP = {
 
 
 def text_symbol_type(text):
-    """仅按整条已有文本判类；返回中文类型和命中依据，不推断新接线。"""
+    """按已有文本的完整关键词、数字格式和 supply 包含规则判类，不推断新接线。"""
     rule = endpoint_text_rule(text)
     return ('接地符号' if rule == 'ground_keyword' else
-            '电源符号' if rule in ('power_keyword', 'voltage_text') else '网络名称'), rule
+            '电源符号' if rule in POWER_TEXT_RULES else '网络名称'), rule
 
 
 def component_value(component, ground_references):
@@ -381,14 +971,15 @@ def _segments_intersect(a, b, c, d):
 
 
 def choose_source_gap_bridge(start, end, allowed_branch_ids, branch_paths,
-                             branch_bounds, max_gap_px=MAX_SOURCE_GAP_PX):
+                             branch_bounds, max_gap_px=MAX_SOURCE_GAP_PX,
+                             crossing_exemption=None):
     """为已证明属于同一源顶点的线端选择短正交衔接。
 
     输入线端、当前顶点半边分区内的原分支 ID 和所有接受的原分支几何；
     输出包含首尾的点列及拒绝原因。距离使用原图像素欧氏距离，默认上限
-    5 像素；只排除该源顶点分区所属分支，其余分支即使属于同一全局网络
-    也视为障碍，从而保留不导通交叉的不同分区。两种最短正交折线均与
-    其他分支相交时拒绝，不更改原网表或原有线段。
+    5 像素；只排除该源顶点分区所属分支。明确的不导通交叉点可提供
+    其他分区的分支及交叉区域，仅在候选线完全位于该区域时豁免这些分支；
+    其他碰撞仍拒绝，不更改原网表或原有线段。
     """
     start, end = point(start), point(end)
     if start == end:
@@ -405,12 +996,17 @@ def choose_source_gap_bridge(start, end, allowed_branch_ids, branch_paths,
         if candidate not in candidates:
             candidates.append(candidate)
     for candidate in candidates:
+        # 仅允许交叉点检测区域内的衔接穿过已确认的其他分区。
+        region = crossing_exemption.get('region') if crossing_exemption else None
+        inside = bool(region) and all(region[0] <= p[0] <= region[2]
+                                      and region[1] <= p[1] <= region[3] for p in candidate)
+        exempt = crossing_exemption['other_branch_ids'] if inside else set()
         blocked = False
         for p, q in zip(candidate, candidate[1:]):
             xlo, xhi = sorted((p[0], q[0]))
             ylo, yhi = sorted((p[1], q[1]))
             for bid, path in branch_paths.items():
-                if bid in allowed_branch_ids:
+                if bid in allowed_branch_ids or bid in exempt:
                     continue
                 bx1, by1, bx2, by2 = branch_bounds[bid]
                 if bx2 < xlo or bx1 > xhi or by2 < ylo or by1 > yhi:
@@ -491,7 +1087,7 @@ def drawing_contact_witness(terminal, debug_terminal, component, debug_component
             raise ValueError('实测芯片端口缺少一致的语义引脚或导线验证证据')
         points = list(map(point, evidence.get('matched_path_points', [])))
     else:
-        if (component.get('category') not in ('arrow', 'Circle', 'T-shape')
+        if (component.get('category') not in (ARROW_CATEGORIES | ENDPOINT_CATEGORIES)
                 or assignment.get('boundary_source') != 'inline_original_wire'
                 or evidence.get('kind') != 'inline_marker'
                 or point(evidence.get('point')) != point(terminal['point'])):
@@ -568,33 +1164,36 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261210.v13_category_compat',
+             'conversion_rules_version': '20261210.v22_category_compat',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
              'route_format': 'axis_route.unit_steps_preserved.v5',
              'receiver_compatibility': '未验证接收程序；主网表连接仅含 start、end、route；核查用的精确线迹保存在 connection_geometry',
-             'reference_policy': '有 id 时 connections 使用 id 或 id.number；否则使用 ref 或 ref.number；ref/value 保留原文',
-             'empty_route_policy': '同位引用允许空路径；源分区内短间隙超过阈值或与其他分区几何冲突时保留空路径并记录原因',
+             'reference_policy': '同名 ref 使用唯一数字后缀；connections 使用 ref 或 ref.number；value 保留原文',
+             'empty_route_policy': '同位引用允许空路径；短间隙超限或与未经豁免的分区几何冲突时保留空路径并记录原因',
              'electrical_network_policy': '只导出物理线路；不按同名文本或地符号自动合网',
              'source_nets': source.get('nets', []), 'source_ground_references': source.get('ground_references', []),
              'source_crossings': source.get('wire_geometry', {}).get('crossings', []),
              'component_mapping': [], 'terminal_mapping': [], 'node_mapping': [],
              'evidenced_contact_mappings': [], 'rejected_contact_evidence': [],
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
-             'endpoint_text_policy': 'Circle 与 T-shape 按已有文本判为电源/接地/网络名称，无文本默认电源；arrow 保留箭头',
+             'endpoint_text_policy': 'Circle 与 T-shape 有文本按文本判类；无文本转网络名称，继承源芯片引脚名称或明确上游编号，多引脚选择唯一直线连接，否则 unknown；arrow 规则不变',
+             'unnamed_endpoint_name_mappings': [],
+             'arrow_direction_policy': '原图尖头判断左右上下及双向写入 value；可靠轴向写入 direction，position 保存源箭头框；证据不足时方向留空',
+             'arrow_direction_mappings': [],
              'chip_pin_coordinate_policy': '仅用冻结接触/anchor_point、源引脚关系的 OCR 框投射检测边框；不重新运行 CV 或引脚匹配',
              'ground_orientation_policy': '接地单引脚中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'ground_orientation_mappings': [],
              'circle_power_orientation_policy': 'Circle 和 T-shape 电源中心偏移横纵均不超过4像素时使用已归属源导线切向，其余沿用源框接触几何；未知保持 NULL',
              'circle_power_orientation_mappings': [],
-             'pin_number_policy': '保留明确印刷号，缺号分配未占用正整数；sequence 仅保存明确印刷号',
+             'pin_number_policy': '普通双脚按接触点左上为1、右下为2；其他类别保留明确印刷号，缺号分配未占用正整数；sequence 保存明确印刷号',
              'excluded_raw_branches': [],
              'unresolved_terminals': []}
     components, connections = [], []
     refs, counts = set(), Counter()
     anchors, pin_map, component_map = {}, {}, {}
-    # 所有文本名称提前预留，防止自动生成位号碰撞；不能改变网络名称原文来消解冲突。
+    # 所有源名称提前预留，后缀引用不能占用其他对象的原名称；value 保留原文。
     label_counts = Counter(a.get('text') for a in source.get('terminal_annotations', [])
                            if a.get('text') and text_symbol_type(a['text'])[0] == '网络名称')
     label_names = set(label_counts)
@@ -603,18 +1202,47 @@ def convert(source_path):
     reference_counts = label_counts.copy()
     endpoint_relabels = {c['id']: name for c in source['components']
                          if (name := endpoint_network_name(c)) is not None}
+    unnamed_endpoint_names = unnamed_endpoint_network_names(source, debug)
+    endpoint_relabels.update({cid: info['name'] for cid, info in unnamed_endpoint_names.items()})
+    arrow_names = arrow_network_names(source)
+    if arrow_names:
+        arrow_image, arrow_image_info = load_arrow_source_image(source_path)
+    else:
+        arrow_image, arrow_image_info = None, {'reason': 'no_arrows'}
+    audit['arrow_direction_image'] = arrow_image_info
+    arrow_counts = Counter(v['name'] for v in arrow_names.values())
+    # 箭头同名时使用后缀区分引用，value 始终保留最终文本，不改变物理连接。
+    occupied = label_names | explicit_refs | set(endpoint_relabels.values()) | set(arrow_counts)
+    arrow_refs, suffixes = {}, Counter()
+    for cid, info in arrow_names.items():
+        base = info['name']
+        if arrow_counts[base] == 1 and base not in label_names | explicit_refs | set(endpoint_relabels.values()):
+            ref = base
+        else:
+            while True:
+                suffixes[base] += 1
+                ref = f'{base}_{suffixes[base]}'
+                if ref not in occupied:
+                    break
+        occupied.add(ref)
+        arrow_refs[cid] = ref
     for c in source['components']:
+        if c['id'] in arrow_names:
+            continue
         if c['id'] in endpoint_relabels:
-            # 每个源对象预留一个目标引用；同名对象由独立 ID 区分。
+            # 每个源对象预留一个目标引用；同名对象由 ref 后缀区分。
             reference_counts[endpoint_relabels[c['id']]] += 1
         else:
             names = {str(a['content']) for a in c.get('text_attributes', []) if a.get('role') == 'reference' and a.get('content')}
             reference_counts.update(names)
-    reserved = label_names | explicit_refs | set(endpoint_relabels.values())
+    reserved = label_names | explicit_refs | set(endpoint_relabels.values()) | set(arrow_refs.values())
+    duplicate_suffixes = Counter()
     debug_components = {c['id']: c for c in debug.get('components', [])}
     direction_source_terminals = {t['id']: t for t in source.get('terminals', [])}
     direction_debug_terminals = {t['id']: t for t in debug.get('terminals', [])}
     direction_physical_nets = {n['id']: n for n in (source.get('wire_geometry') or {}).get('physical_nets', [])}
+    direction_debug_nodes = {n['id']: n for n in debug.get('junction_nodes', [])}
+    direction_debug_branches = {b['id']: b for b in debug.get('wire_branches', [])}
     def generated(prefix):
         while True:
             counts[prefix] += 1
@@ -627,22 +1255,66 @@ def convert(source_path):
             raise ValueError(f'{ref} 缺少包围框')
         if not all(math.isfinite(float(v)) for v in bbox) or bbox[0] > bbox[2] or bbox[1] > bbox[3]:
             raise ValueError(f'{ref} 包围框无效')
+        if reference_counts[ref] > 1:
+            base = ref
+            # 保留所有重复对象，跳过源名称及已有引用，防止名称本身含后缀时发生覆盖。
+            while True:
+                duplicate_suffixes[base] += 1
+                ref = f'{base}_{duplicate_suffixes[base]}'
+                if ref not in refs and ref not in reserved:
+                    break
         refs.add(ref)
         obj = {'ref': ref, 'type': typ, 'value': value, 'direction': direction,
                'pins': pins or [], 'position': list(bbox)}
-        if reference_counts[ref] > 1:
-            obj['id'] = generated('OBJ')
-            refs.add(obj['id'])
         components.append(obj)
         return obj
 
     for c in source['components']:
         attrs = c.get('text_attributes', [])
+        if c['id'] in arrow_names:
+            info, ref = arrow_names[c['id']], arrow_refs[c['id']]
+            arrow_direction, direction_evidence = arrow_direction_from_image(arrow_image, c['bbox'])
+            # direction 表达箭头的水平/垂直轴向；双向箭头复用图形检测的轴向证据。
+            # 方向不可靠或双向缺少唯一轴向时保持空值，不从检测框长宽猜测。
+            axis = ('H' if arrow_direction in ('left', 'right') else
+                    'V' if arrow_direction in ('up', 'down') else
+                    direction_evidence.get('axis') if arrow_direction == 'IO' else '')
+            axis = axis if axis in ('H', 'V') else ''
+            audit['arrow_direction_mappings'].append({'source_id': c['id'], 'ref': ref,
+                'source_bbox': c['bbox'], 'direction': arrow_direction, 'axis': axis, 'evidence': direction_evidence})
+            value = info['name'] + (f'({arrow_direction})' if arrow_direction else '')
+            # 网络名称无引脚；内部锚点仍来自源箭头接触，维持原路径与连通关系。
+            obj = add_component(ref, '网络名称', value, c['bbox'], direction=axis)
+            obj['category'] = c['_source_category']
+            source_pins = c.get('pins', [])
+            contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
+            coords = list(dict.fromkeys(point(q['point']) for q in contacts if q.get('point') is not None))
+            if len(coords) > 1:
+                errors.append({'type': 'network_label_multiple_anchors', 'component_id': c['id'],
+                               'points': list(map(xy, coords)), 'detail': '箭头存在多个不同接触位置，不猜测合并'})
+            if coords:
+                anchors[ref] = coords[0]
+            for source_pin in source_pins:
+                pin_map[source_pin['id']] = ref
+            component_map[c['id']] = ref
+            entry = {'source_id': c['id'], 'source_category': c['category'],
+                     'source_pin_ids': [p['id'] for p in source_pins],
+                     'source_text_attributes': attrs, 'ref': ref, 'id': None,
+                     'connection_reference': ref, 'type': '网络名称',
+                     'source_contacts': contacts, 'name_resolution': info}
+            audit['endpoint_reclassifications'].append(entry)
+            audit['component_mapping'].append({**entry, 'ref_source': info['basis']})
+            continue
         if c['id'] in endpoint_relabels:
             # 一个源对象仅生成一个目标对象；所有源引脚映射有记录，不按接触数复制器件。
             name = endpoint_relabels[c['id']]
-            obj = add_component(name, '网络名称', name, c['bbox'])
-            endpoint = obj.get('id', name)
+            axis, axis_evidence = network_endpoint_wire_axis(
+                c, direction_source_terminals, direction_debug_terminals, direction_physical_nets,
+                direction_debug_nodes, direction_debug_branches)
+            obj = add_component(name, '网络名称', name, c['bbox'], direction=axis)
+            endpoint = obj['ref']
+            audit.setdefault('network_name_orientation_mappings', []).append({
+                'source_id': c['id'], 'ref': endpoint, 'direction': axis, 'evidence': axis_evidence})
             source_pins = c.get('pins', [])
             contacts = [q for pin in source_pins for q in pin.get('contacts', [])]
             coords = list(dict.fromkeys(point(q['point']) for q in contacts if q.get('point') is not None))
@@ -656,10 +1328,15 @@ def convert(source_path):
             component_map[c['id']] = endpoint
             entry = {'source_id': c['id'], 'source_category': c['category'],
                      'source_pin_ids': [pin['id'] for pin in source_pins],
-                     'source_text_attributes': attrs, 'ref': name, 'id': obj.get('id'),
+                     'source_text_attributes': attrs, 'ref': obj['ref'], 'original_ref': name,
                      'connection_reference': endpoint, 'type': '网络名称', 'source_contacts': contacts}
+            if c['id'] in unnamed_endpoint_names:
+                entry['name_resolution'] = unnamed_endpoint_names[c['id']]
+                audit['unnamed_endpoint_name_mappings'].append({
+                    'source_id': c['id'], 'ref': endpoint, **unnamed_endpoint_names[c['id']]})
             audit['endpoint_reclassifications'].append(entry)
-            audit['component_mapping'].append({**entry, 'ref_source': 'bound_endpoint_text'})
+            audit['component_mapping'].append({**entry, 'ref_source': (
+                'source_chip_pin_or_unknown' if c['id'] in unnamed_endpoint_names else 'bound_endpoint_text')})
             continue
         names = list(dict.fromkeys(str(a['content']) for a in attrs if a.get('role') == 'reference' and a.get('content')))
         if len(names) > 1:
@@ -669,7 +1346,7 @@ def convert(source_path):
             bound_texts = [str(a['content']) for a in attrs if a.get('content')]
             rules = {endpoint_text_rule(t) for t in bound_texts}
             typ = '接地符号' if 'ground_keyword' in rules else '电源符号'
-            if 'ground_keyword' in rules and rules & {'power_keyword', 'voltage_text'}:
+            if 'ground_keyword' in rules and rules & POWER_TEXT_RULES:
                 errors.append({'type': 'mixed_ground_power_texts', 'component_id': c['id'], 'texts': bound_texts,
                                'detail': '同一端点同时命中接地和电源，保留文本并输出待复核结果'})
         if c['category'] not in TYPE_MAP:
@@ -680,7 +1357,7 @@ def convert(source_path):
         bbox = c['bbox']
         if typ == '电源符号':
             text_boxes = [a.get('coord') for a in debug_components.get(c['id'], {}).get('matched_texts', [])
-                          if a.get('text') and endpoint_text_rule(a['text']) in ('power_keyword', 'voltage_text')
+                          if a.get('text') and endpoint_text_rule(a['text']) in POWER_TEXT_RULES
                           and isinstance(a.get('coord'), list) and len(a['coord']) == 4]
             if text_boxes:
                 bbox = [min(b[0] for b in text_boxes), min(b[1] for b in text_boxes),
@@ -692,10 +1369,11 @@ def convert(source_path):
               or (c.get('category') in TYPE_MAP
                   and c.get('category') not in ENDPOINT_CATEGORIES)):
             obj['category'] = c['_source_category']
-        endpoint_ref = obj.get('id', ref)
+        original_ref, ref = ref, obj['ref']
+        endpoint_ref = ref
         component_map[c['id']] = endpoint_ref
-        audit['component_mapping'].append({'source_id': c['id'], 'ref': ref,
-                                            'ref_source': 'bound_reference' if names and prefix != '#PWR' else 'generated', 'id': obj.get('id'), 'connection_reference': endpoint_ref,
+        audit['component_mapping'].append({'source_id': c['id'], 'ref': ref, 'original_ref': original_ref,
+                                            'ref_source': 'bound_reference' if names and prefix != '#PWR' else 'generated', 'connection_reference': endpoint_ref,
                                             'source_category': c['category'], 'source_text_attributes': attrs})
         source_pins = list(c.get('pins', []))
         required = 2 if c['category'] in FIXED_TWO_PIN else 1 if c['category'] in SINGLE_PIN else None
@@ -707,12 +1385,34 @@ def convert(source_path):
             while len(source_pins) < required:
                 source_pins.append({'number': None, 'number_kind': 'unknown', 'contacts': [],
                                     '_placeholder': True})
+        spatial_numbers = {}
+        if c['category'] in SPATIAL_TWO_PIN and len(source_pins) == 2:
+            # 双脚器件按原图像素接触点分配端点号：横向从左到右，纵向从上到下。
+            # 两点必须各自唯一且主轴明确；缺点或对角线平局不虚构侧别。
+            pin_points = []
+            for source_pin in source_pins:
+                points = list(dict.fromkeys(point(q['point']) for q in source_pin.get('contacts', [])
+                                            if q.get('point') is not None))
+                pin_points.append(points[0] if len(points) == 1 else None)
+            if all(q is not None for q in pin_points):
+                dx = abs(pin_points[0][0] - pin_points[1][0])
+                dy = abs(pin_points[0][1] - pin_points[1][1])
+                if dx != dy:
+                    axis = 0 if dx > dy else 1
+                    order = sorted(range(2), key=lambda i: pin_points[i][axis])
+                    spatial_numbers = {id(source_pins[i]): str(rank) for rank, i in enumerate(order, 1)}
+            if not spatial_numbers:
+                warnings.append({'type': 'ordinary_pin_side_unresolved', 'component_id': c['id'],
+                                 'points': [xy(q) if q is not None else [] for q in pin_points],
+                                 'detail': '缺少唯一接触点或横纵偏移相等，无法确定左右或上下；沿用原编号规则'})
         used = {str(p['number']) for p in c.get('pins', [])
                 if p.get('number') is not None and p.get('number_kind') == 'upstream'}
         emitted, side_items, next_number = set(), defaultdict(list), 1
         for p in source_pins:
             printed = p.get('number') is not None and p.get('number_kind') == 'upstream'
-            if printed:
+            if spatial_numbers:
+                number = spatial_numbers[id(p)]
+            elif printed:
                 number = str(p['number'])
             else:
                 while str(next_number) in used:
@@ -730,7 +1430,7 @@ def convert(source_path):
             coord = ps[0] if ps else None
             pole = p.get('pole') or ''
             target_pin = {'number': number, 'name': str(p.get('name') or ''), 'pole': str(pole),
-                          'sequence': number if printed else '', 'position': '', 'x_y': []}
+                          'sequence': str(p['number']) if printed else '', 'position': '', 'x_y': []}
             obj['pins'].append(target_pin)
             endpoint = f'{endpoint_ref}.{number}'
             if not p.get('_placeholder'):
@@ -909,11 +1609,26 @@ def convert(source_path):
         ref = text if typ == '网络名称' else generated('#PWR')
         pins = [] if typ == '网络名称' else [
             {'number': '1', 'name': '', 'pole': '', 'sequence': '', 'position': '', 'x_y': []}]
-        obj = add_component(ref, typ, text, a.get('bbox'), pins=pins)
-        endpoint = obj.get('id', ref) + ('.1' if pins else '')
+        axis, axis_evidence = 'NULL', None
+        if typ == '网络名称':
+            # 标注沿用主终端的导线证据；终端可能属于器件，也可能是无器件自由端。
+            # 不使用文本框位置或整个网络的其他分支推断方向。
+            if a.get('net_id') != t.get('net_id'):
+                axis_evidence = {'reason': 'annotation_net_mismatch', 'terminal_id': tid}
+            else:
+                axis, axis_evidence = terminal_wire_axis(
+                    {'terminal_id': tid, 'point': t.get('point')}, t.get('component_id'), t.get('pin_id'),
+                    direction_source_terminals, direction_debug_terminals, direction_physical_nets,
+                    direction_debug_nodes, direction_debug_branches)
+        obj = add_component(ref, typ, text, a.get('bbox'), pins=pins, direction=axis)
+        original_ref, ref = ref, obj['ref']
+        if typ == '网络名称':
+            audit.setdefault('network_annotation_orientation_mappings', []).append({
+                'source_annotation_id': a.get('id'), 'ref': ref, 'direction': axis, 'evidence': axis_evidence})
+        endpoint = ref + ('.1' if pins else '')
         anchors[endpoint] = coord
         labels_by_tid[tid].append(endpoint)
-        audit['label_mapping'].append({'source_annotation': a, 'ref': ref, 'id': obj.get('id'),
+        audit['label_mapping'].append({'source_annotation': a, 'ref': ref, 'original_ref': original_ref,
                                        'type': typ, 'classification_rule': rule,
                                        'connection_reference': endpoint, 'anchor': xy(coord)})
 
@@ -1083,10 +1798,48 @@ def convert(source_path):
     audit['source_gap_bridge_policy'] = {
         'max_distance_px': MAX_SOURCE_GAP_PX,
         'metric': '原图像素欧氏距离',
-        'constraint': '仅同一源半边分区或已验证源顶点，不与其他已接受分支相交',
+        'constraint': '仅同一源半边分区或已验证源顶点；明确不导通交叉的检测区域内可穿过该交叉其他分区，其余分支仍禁止相交',
         'other_geometry_scope': '冻结结果中的已接受分支；不覆盖未保存的原图像素',
     }
     audit['source_gap_bridges'] = []
+    crossings_by_node = defaultdict(list)
+    for crossing in geom.get('crossings', []):
+        if crossing.get('electrically_connected_at_crossing') is False:
+            crossings_by_node[crossing.get('source_node_id')].append(crossing)
+
+    def crossing_exemption_for(key):
+        """核实正式交叉记录与调试半边分区一致，返回限定在检测区域的豁免。"""
+        if key[0] != 'node':
+            return None
+        node = nodes[key[1]]
+        crossings = crossings_by_node.get(key[1], [])
+        groups = node.get('partition') or []
+        region = node.get('region') or []
+        if node.get('state') != 'crossover' or len(crossings) != 1 or len(groups) < 2 or not region:
+            return None
+        if crossings[0].get('point') is None or point(crossings[0]['point']) != point(node['center']):
+            return None
+        if key[2] >= len(groups) or any(not group for group in groups):
+            return None
+        # 每个分区的全部分支必须进入正式网表，且各分区各自对应唯一物理网络。
+        # 两分区可以经其他路径属于同一网络，但本交叉处仍须遵守源结果的不导通分区。
+        group_nets = []
+        for group in groups:
+            if any(bid not in accepted for bid in group):
+                return None
+            ids = {accepted[bid]['physical_net_id'] for bid in group}
+            if len(ids) != 1:
+                return None
+            group_nets.append(next(iter(ids)))
+        declared = [part.get('physical_net_id') for part in crossings[0].get('partitions', [])]
+        if (not all(isinstance(net, str) and net for net in group_nets + declared)
+                or sorted(group_nets) != sorted(declared)):
+            return None
+        coords = [point(p) for p in region]
+        box = (min(p[0] for p in coords), min(p[1] for p in coords),
+               max(p[0] for p in coords), max(p[1] for p in coords))
+        return {'node_id': key[1], 'region': box, 'physical_net_id': group_nets[key[2]],
+                'other_branch_ids': {bid for i, group in enumerate(groups) if i != key[2] for bid in group}}
 
     def emit_path(start, end, traversal):
         paths, provenance = [], []
@@ -1117,8 +1870,9 @@ def convert(source_path):
             nonlocal failure
             if failure or a == b:
                 return
+            exemption = crossing_exemption_for(key)
             candidate, reason = choose_source_gap_bridge(
-                a, b, allowed_at_vertex(key), branch_paths, branch_bounds)
+                a, b, allowed_at_vertex(key), branch_paths, branch_bounds, crossing_exemption=exemption)
             if candidate is None:
                 failure = {'reason': reason, 'kind': kind, 'source_vertex': list(key),
                            'from': xy(a), 'to': xy(b),
@@ -1128,7 +1882,13 @@ def convert(source_path):
             bridges.append({'kind': kind, 'source_vertex': list(key),
                             'from': xy(a), 'to': xy(b),
                             'distance_px': math.dist(a, b),
-                            'points': list(map(xy, candidate))})
+                            'points': list(map(xy, candidate)),
+                            'crossing_exemption': ({'node_id': exemption['node_id'],
+                                'region': list(exemption['region']), 'physical_net_id': exemption['physical_net_id'],
+                                'other_branch_ids': sorted(exemption['other_branch_ids'])}
+                                if exemption and all(exemption['region'][0] <= p[0] <= exemption['region'][2]
+                                    and exemption['region'][1] <= p[1] <= exemption['region'][3] for p in candidate)
+                                else None)})
 
         first_vertex = traversal_vertex(traversal[0], True)
         if start not in anchors or end not in anchors:
@@ -1256,7 +2016,7 @@ def convert(source_path):
                          'count': len(audit['semantic_route_geometry']),
                          'detail': '部分已有连接无法安全输出线路，保留空 route 与原分支，需人工核查'})
     if any(v>1 for v in reference_counts.values()):
-        warnings.append({'type':'duplicate_refs_use_ids', 'names':{k:v for k,v in reference_counts.items() if v>1}, 'detail':'用户已允许增加独立 id；连线使用 id，ref/value 保留原文，不自动合网'})
+        warnings.append({'type':'duplicate_refs_use_suffixes', 'names':{k:v for k,v in reference_counts.items() if v>1}, 'detail':'同名对象 ref 使用不冲突的数字后缀；value 保留原文，不自动合网'})
     if source.get('nets') and any(len(n.get('physical_net_ids',[]))>1 for n in source['nets']):
         warnings.append({'type': 'electrical_merge_requires_receiver_policy', 'detail': '分开的同名地保持物理分离；源电气归并保存在 source_nets'})
     audit['anchors'] = {name:xy(p) for name,p in anchors.items()}
@@ -1305,7 +2065,7 @@ def render_svg(main, audit, path):
     from html import escape
     geometry = {record['connection_index']: record for record in audit['connection_geometry']}
     pts = [point(p) for record in geometry.values() for p in record['points']]
-    boxes = [c['position'] for c in main['components']]
+    boxes = [c['position'] for c in main['components'] if len(c['position']) == 4]
     xs = [p[0] for p in pts]+[v for b in boxes for v in (b[0],b[2])]
     ys = [p[1] for p in pts]+[v for b in boxes for v in (b[1],b[3])]
     x0,y0,x1,y1 = min(xs,default=0)-20,min(ys,default=0)-20,max(xs,default=100)+20,max(ys,default=100)+20
@@ -1314,6 +2074,8 @@ def render_svg(main, audit, path):
         points = ' '.join(f'{fmt(p[0])},{fmt(p[1])}' for p in geometry[i]['points'])
         out.append(f'<polyline points="{points}" fill="none" stroke="#2463a0" stroke-width="1"/>')
     for c in main['components']:
+        if len(c['position']) != 4:
+            continue
         x,y,x2,y2 = c['position']
         if c['type']=='连接节点':
             continue
