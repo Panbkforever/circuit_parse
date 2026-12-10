@@ -1,6 +1,6 @@
 # 网表转换模块
 
-本文依据 AutoDL 项目 `/root/autodl-tmp/pcb_extract_copy/tools/convert_existing_netlist.py` 编写。核对日期：2026-11-10；脚本 SHA-256：`e8803bfccf24fbda6736ac0f0fa5aba624b57469fc48400ae7b14ccfbd2ab507`；审计记录中的规则版本为 `20261110.v12`。脚本变化后应重新核对本文。
+本文依据 AutoDL 项目 `/root/autodl-tmp/pcb_extract_copy/tools/convert_existing_netlist.py` 编写。类别输出兼容映射更新于2026-12-10；规则版本为 `20261210.v13_category_compat`。算法、几何和接线规则沿用原实现。
 
 ## 职责与输入
 
@@ -68,3 +68,71 @@ T-shape 和 Circle 使用相同判类规则：电源关键词或电压格式对�
 审计检查包括源对象及连接点对应、物理连通分区、端点引用、锚点和路径回放。`geometry_coverage` 和 `checks.all_geometry_in_target_connections` 说明目标连接是否承载了全部源几何；`source_gap_bridge_status` 记录是否存在无法安全衔接的路径，`route_geometry_status` 还考虑其他未表达线迹。总体 `status` 由错误列表决定，几何子状态为 `needs_review` 时总体仍可能为 `passed`。因此总体 `passed` **不等于所有源线迹均在目标文件中，也不证明接收端绘图或电路识别正确**。
 
 查看问题时应区分：源网表已有错误、转换造成的字段或几何差异、以及接收端如何解释目标格式。当前脚本及本说明未验证接收端实际绘图行为。
+
+## YOLO26 79类输出兼容（2026-12-10）
+
+中文类型以用户提供的 class_stat.xlsx 为依据。默认位号前缀是序列化时的组织编号，不用于推断器件功能；已有绑定位号仍优先保留。原有类型映射保持不变。无位号才使用前缀生成编号，共用前缀时沿用现有防冲突逻辑。
+
+本次补齐42个总类别的类型与前缀，共覆盖79个模型类别中的73个；另外6个类别属于暂缓处理的两个系列：`ntc_voltage_resistor`、`ntc_voltage_resistor1`，以及 `pulse_transformer`、`pulse_transformer1`、`pulse_transformer_1`、`pulse_transformer_2`。它们维持此前行为，不按文字区分压敏/热敏，也不合并变压器部件。
+
+芯片 category 统一为 chip；其他已映射的普通器件明确输出原始细分类别，包括没有数字后缀的 nmos、speaker 等。Circle/T-shape 的已有语义转换规则不变。
+
+本次仅修改类型名称、缺失位号的编号前缀和类别字段的保存。检测、阈值、OCR、文字绑定、引脚匹配、导线拓扑、固定脚数集合以及连接路径规则不变。NMOS等器件只导出现有源引脚，不补G/D/S；connector_ point/connector_jumper只增加名称映射，不改变其上游拓扑身份。
+
+|内部总类别|输出type|缺少位号时的前缀|
+|---|---|---|
+|`Circle`|电源符号|`#PWR`|
+|`T-shape`|电源符号|`#PWR`|
+|`ac_voltage`|交流电压源|`V`|
+|`antenna`|天线|`ANT`|
+|`arrow`|箭头|`AR`|
+|`battery`|电池|`BT`|
+|`brace`|大括号|`BR`|
+|`breakdown_diode`|单向击穿二极管|`D`|
+|`bridge_rectifier`|桥式整流器|`BR`|
+|`brushed_motor`|直流有刷电机|`M`|
+|`buzzer`|蜂鸣器|`BZ`|
+|`capacitor`|电容|`C`|
+|`chip`|IC芯片(核心器件)|`U`|
+|`coax_connector`|同轴射频连接器|`J`|
+|`coaxial_choke_inductor`|磁芯同轴扼流圈|`L`|
+|`connector_ point`|连接点|`J`|
+|`connector_jumper`|跳线|`JP`|
+|`cored_inductor`|带磁芯电感|`L`|
+|`crystal`|晶振|`Y`|
+|`dc_motor`|直流电机|`M`|
+|`dc_voltage`|直流电源|`V`|
+|`diac_diode`|双向击穿二极管|`D`|
+|`diode`|二极管|`D`|
+|`diode_bridge`|整流桥|`BR`|
+|`double_arrow`|双向箭头|`AR`|
+|`dpdt_switch`|双刀开关|`SW`|
+|`drmos`|集成功率模块|`U`|
+|`emi_filter`|电源滤波器|`FL`|
+|`fuse`|保险丝|`F`|
+|`ground`|接地符号|`#PWR`|
+|`inductor`|电感|`L`|
+|`inverter`|反相器|`U`|
+|`li_battery`|锂电池|`BT`|
+|`light_diode`|发光二极管|`D`|
+|`motor`|马达|`M`|
+|`mov`|压敏电阻|`RV`|
+|`nmos`|N沟道MOS管|`Q`|
+|`npn_transistor`|NPN型三极管|`Q`|
+|`opamp`|运算放大器|`U`|
+|`optocoupler`|光耦|`U`|
+|`oscillator`|振荡器|`Y`|
+|`photo-diode`|光电二极管|`D`|
+|`pmos`|P沟道MOS管|`Q`|
+|`pnp_transistor`|PNP型三极管|`Q`|
+|`polarized_capacitor`|极性电容|`C`|
+|`potentiometer`|可变电阻|`RV`|
+|`resistor`|电阻|`R`|
+|`speaker`|扬声器|`LS`|
+|`spst_switch`|单刀开关|`SW`|
+|`three_connector`|三连接器|`J`|
+|`transmission_line`|传输线|`TL`|
+|`tunnel_diode`|隧道二极管|`D`|
+|`two_connector`|两连接器|`J`|
+|`variable_capacitor`|可变电容|`C`|
+|`zener_diode`|齐纳二极管|`D`|

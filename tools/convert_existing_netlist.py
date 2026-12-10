@@ -68,6 +68,52 @@ TYPE_MAP = {
     'arrow': ('箭头', 'AR'), 'zener_diode': ('齐纳二极管', 'D'),
     'diode': ('二极管', 'D'), 'inductor': ('电感', 'L'),
     'motor': ('马达', 'M'), 'mov': ('压敏电阻', 'RV'), 'fuse': ('保险丝', 'F'),
+    # class_stat.xlsx: output labels and fallback references only. Pin/contact
+    # handling remains unchanged; no new fixed pin counts or terminal semantics.
+    'ac_voltage': ('交流电压源', 'V'),
+    'antenna': ('天线', 'ANT'),
+    'battery': ('电池', 'BT'),
+    'brace': ('大括号', 'BR'),
+    'breakdown_diode': ('单向击穿二极管', 'D'),
+    'brushed_motor': ('直流有刷电机', 'M'),
+    'buzzer': ('蜂鸣器', 'BZ'),
+    'coax_connector': ('同轴射频连接器', 'J'),
+    'coaxial_choke_inductor': ('磁芯同轴扼流圈', 'L'),
+    'connector_ point': ('连接点', 'J'),
+    'connector_jumper': ('跳线', 'JP'),
+    'cored_inductor': ('带磁芯电感', 'L'),
+    'crystal': ('晶振', 'Y'),
+    'dc_motor': ('直流电机', 'M'),
+    'dc_voltage': ('直流电源', 'V'),
+    'diac_diode': ('双向击穿二极管', 'D'),
+    'double_arrow': ('双向箭头', 'AR'),
+    'dpdt_switch': ('双刀开关', 'SW'),
+    'inverter': ('反相器', 'U'),
+    'li_battery': ('锂电池', 'BT'),
+    'light_diode': ('发光二极管', 'D'),
+    'npn_transistor': ('NPN型三极管', 'Q'),
+    'opamp': ('运算放大器', 'U'),
+    'oscillator': ('振荡器', 'Y'),
+    'photo-diode': ('光电二极管', 'D'),
+    'pnp_transistor': ('PNP型三极管', 'Q'),
+    'polarized_capacitor': ('极性电容', 'C'),
+    'potentiometer': ('可变电阻', 'RV'),
+    'speaker': ('扬声器', 'LS'),
+    'spst_switch': ('单刀开关', 'SW'),
+    'three_connector': ('三连接器', 'J'),
+    'transmission_line': ('传输线', 'TL'),
+    'tunnel_diode': ('隧道二极管', 'D'),
+    'two_connector': ('两连接器', 'J'),
+    'variable_capacitor': ('可变电容', 'C'),
+    'nmos': ('N沟道MOS管', 'Q'),
+    'optocoupler': ('光耦', 'U'),
+    'diode_bridge': ('整流桥', 'BR'),
+    'bridge_rectifier': ('桥式整流器', 'BR'),
+    'drmos': ('集成功率模块', 'U'),
+    'pmos': ('P沟道MOS管', 'Q'),
+    'emi_filter': ('电源滤波器', 'FL'),
+    # Deferred: ntc_voltage_resistor needs text disambiguation;
+    # pulse_transformer includes separately annotated parts requiring merging.
 }
 
 
@@ -522,7 +568,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261110.v12',
+             'conversion_rules_version': '20261210.v13_category_compat',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -642,7 +688,9 @@ def convert(source_path):
         obj = add_component(ref, typ, value, bbox)
         if c.get('category') == 'chip':
             obj['category'] = 'chip'
-        elif c.get('_source_category') != c.get('category'):
+        elif (c.get('_source_category') != c.get('category')
+              or (c.get('category') in TYPE_MAP
+                  and c.get('category') not in ENDPOINT_CATEGORIES)):
             obj['category'] = c['_source_category']
         endpoint_ref = obj.get('id', ref)
         component_map[c['id']] = endpoint_ref
