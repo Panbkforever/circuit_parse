@@ -16,20 +16,25 @@ import unicodedata
 # 用户指定的完整关键词集合；按整条文本匹配，忽略大小写，不作子串推断。
 POWER_KEYWORDS = {
     'VDD', 'VCC', 'VCC3.3', 'VCC5', 'VDDIO', 'AVCC', 'DVCC', 'PWDN',
-    'OUT', 'VM', 'VS', 'VDC', 'ACL', 'ACN', 'VIN', 'VOUT', '+VOUT',
+    'VM', 'VS', 'VDC', 'ACL', 'ACN', 'VIN', 'VOUT', '+VOUT',
     'VBUS', 'SUPPLY', 'V+', '3V3', '5V', '12V', '3.3V', '1.8V',
 }
 GND_KEYWORDS = {'GND', 'GNDA', 'GNDD', 'AGND', 'DGND', 'VSS', 'AVSS'}
+POWER_TEXT_RULES = frozenset({'power_keyword', 'voltage_text', 'supply_text'})
 ENDPOINT_CATEGORIES = frozenset({'Circle', 'T-shape'})
 FIXED_TWO_PIN = frozenset({'resistor', 'capacitor', 'inductor', 'zener_diode', 'fuse', 'mov', 'motor'})
 SPATIAL_TWO_PIN = FIXED_TWO_PIN | {'diode'}
 SINGLE_PIN = frozenset({'ground', 'Circle', 'T-shape'})
 
-# 电压单位必须出现；支持 to、~、～ 范围、括号及右端缺省的 12V ~。
-# fullmatch 防止把 SIGNAL、OUT1 或带说明句的文本仅凭局部片段认作电源。
-_VOLTAGE_VALUE = r'[+-]?\s*(?:\d+(?:\.\d+)?|\.\d+)\s*V'
+# 数字后必须出现 V、VDC 或 ADC（按用户指定文本处理），单位忽略大小写。
+# 区间支持 -、to、~、～，左端可省略单位；保留单值和 12V ~ 的既有格式。
+# 完整匹配避免把带电压片段的任意说明文字误判为电源；supply 另按包含规则处理。
+_VOLTAGE_NUMBER = r'[+-]?\s*(?:\d+(?:\.\d+)?|\.\d+)'
+_VOLTAGE_UNIT = r'(?:VDC|ADC|V)'
+_VOLTAGE_VALUE = rf'{_VOLTAGE_NUMBER}\s*{_VOLTAGE_UNIT}'
 _VOLTAGE_TEXT = re.compile(
-    rf'{_VOLTAGE_VALUE}(?:\s*(?:to|~)\s*{_VOLTAGE_VALUE}|\s*~)?', re.IGNORECASE)
+    rf'(?:{_VOLTAGE_NUMBER}\s*(?:{_VOLTAGE_UNIT})?\s*(?:to|~|-)\s*{_VOLTAGE_VALUE}'
+    rf'|{_VOLTAGE_VALUE}(?:\s*~)?)', re.IGNORECASE)
 _DNI = re.compile(r'(?<![A-Za-z0-9_])DNI(?![A-Za-z0-9_])', re.IGNORECASE)
 
 
@@ -38,6 +43,8 @@ def endpoint_text_rule(text):
     normalized = unicodedata.normalize('NFKC', str(text)).strip().replace('−', '-')
     if normalized.startswith('(') and normalized.endswith(')'):
         normalized = normalized[1:-1].strip()
+    if 'SUPPLY' in normalized.upper():
+        return 'supply_text'
     if normalized.upper() in POWER_KEYWORDS:
         return 'power_keyword'
     if normalized.upper() in GND_KEYWORDS:
@@ -599,10 +606,10 @@ TYPE_MAP = {
 
 
 def text_symbol_type(text):
-    """仅按整条已有文本判类；返回中文类型和命中依据，不推断新接线。"""
+    """按已有文本的完整关键词、数字格式和 supply 包含规则判类，不推断新接线。"""
     rule = endpoint_text_rule(text)
     return ('接地符号' if rule == 'ground_keyword' else
-            '电源符号' if rule in ('power_keyword', 'voltage_text') else '网络名称'), rule
+            '电源符号' if rule in POWER_TEXT_RULES else '网络名称'), rule
 
 
 def component_value(component, ground_references):
@@ -1106,7 +1113,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261130.v21',
+             'conversion_rules_version': '20261210.v22',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -1287,7 +1294,7 @@ def convert(source_path):
             bound_texts = [str(a['content']) for a in attrs if a.get('content')]
             rules = {endpoint_text_rule(t) for t in bound_texts}
             typ = '接地符号' if 'ground_keyword' in rules else '电源符号'
-            if 'ground_keyword' in rules and rules & {'power_keyword', 'voltage_text'}:
+            if 'ground_keyword' in rules and rules & POWER_TEXT_RULES:
                 errors.append({'type': 'mixed_ground_power_texts', 'component_id': c['id'], 'texts': bound_texts,
                                'detail': '同一端点同时命中接地和电源，保留文本并输出待复核结果'})
         if c['category'] not in TYPE_MAP:
@@ -1298,7 +1305,7 @@ def convert(source_path):
         bbox = c['bbox']
         if typ == '电源符号':
             text_boxes = [a.get('coord') for a in debug_components.get(c['id'], {}).get('matched_texts', [])
-                          if a.get('text') and endpoint_text_rule(a['text']) in ('power_keyword', 'voltage_text')
+                          if a.get('text') and endpoint_text_rule(a['text']) in POWER_TEXT_RULES
                           and isinstance(a.get('coord'), list) and len(a['coord']) == 4]
             if text_boxes:
                 bbox = [min(b[0] for b in text_boxes), min(b[1] for b in text_boxes),
