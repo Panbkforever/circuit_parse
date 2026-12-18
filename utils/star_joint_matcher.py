@@ -1,8 +1,8 @@
 """STARFlow-J：器件条件文本组、角色与空归属的稀疏联合匹配。
 
 输入为固定 OCR 与分割结果，输出接口兼容 STARFlow 的三元组。
-组只是一种解释候选；每条文本恰好选择一个归属或空归属，器件没有最低
-或最高文本数，arrow 特例最多一条且仅允许端点名称角色。求解超时保留
+组只是一种解释候选；每条文本恰好选择一个归属或空归属，器件允许无文本。
+普通器件数值文本最多一条，arrow 最多一条端点名称。求解超时保留
 满足容量约束的可行解，说明性文本不会为了完整度被强绑。
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ from .star_flow_matcher import (COMPONENT_DIMENSIONS, ENDPOINT_CATEGORIES,
                                 MaskBoundaryPotential, STARAssignment, TEXT_TO_COMPONENT,
                                 _box_center, _box_diag, _ordered_box, _sigmoid)
 from .star_joint_semantics import (ROLE_NAMES, TextFeatures, parse_text_features,
-                                   arrow_terminal_support, primary_value_key, resolved_text_parts)
+                                   arrow_terminal_support, primary_value_key, resolved_text_parts, consumes_value_slot)
 
 
 @dataclass(frozen=True)
@@ -485,7 +485,7 @@ class STARJointMatcher:
         """角色互补与目标条件布局均需成立；成对项取平均，防止大组自然占优。"""
         roles = {choice.role for choice in selected}
         # 两条各自已经含位号+属性的完整标注不能靠主角色互补制造组奖励，
-        # 如并排R NOTE1。它们仍可作为单项同时绑定同一对象，不施加数量硬约束。
+        # 如并排R NOTE1。纯属性可作为单项共存，含数值的文本另受容量1约束。
         complete_labels = sum(bool(features[c.text].reference) and
                               len({p['role'] for p in features[c.text].text_parts}) > 1
                               for c in selected)
@@ -564,6 +564,8 @@ class STARJointMatcher:
                             continue
                         seen.add(members)
                         for roles in product(*(rows[i] for i in members)):
+                            if sum(self._uses_value(c, features, components) for c in roles) > 1:
+                                continue
                             if any(c.text in anchors and c.component != anchors[c.text] for c in roles):
                                 continue
                             # 同一排、左右分开的位号/数值若各自更支持不同对象，
@@ -593,6 +595,10 @@ class STARJointMatcher:
             bundles.extend(ranked[:self.config.bundle_budget])
         return bundles
 
+    @staticmethod
+    def _uses_value(choice, features, components):
+        return consumes_value_slot(features[choice.text], components[choice.component].get("category"), choice.role)
+
     def _ref(self, choice, features, components):
         f = features[choice.text]
         if f.reference_strength >= self.config.reference_threshold and f.reference_type == components[choice.component].get("category"):
@@ -602,8 +608,8 @@ class STARJointMatcher:
     def _conflict_keys(self, choice, features, components):
         """返回（对象、冲突族、语义值）键；不同属性族独立计数。
 
-        位号与主参数均为软冲突。等值单位共享键，容差/额定值不产生主参数键；
-        同一对象可绑定位号、主参数及多个属性，也可保留多主参数并付出软代价。
+        位号保留软冲突；主参数旧评分键继续用于诊断，数值数量另受硬容量约束。
+        等值单位共享评分键，但同值的两条原始文本仍分别占用数值槽。
         """
         keys = []
         reference = self._ref(choice, features, components)
@@ -643,7 +649,9 @@ class STARJointMatcher:
         fixed, certificates = {}, {}
         penalty = round(self.config.reference_penalty * self.config.score_scale)
         for i, row in enumerate(choices):
-            # 原有优势证书未计入箭头容量竞争，含箭头候选的文本交给联合求解。
+            # 单项优势证书未计入共享容量竞争，数值/箭头候选交给联合求解。
+            if components is not None and any(self._uses_value(c, features, components) for c in row):
+                continue
             if components is not None and any(components[c.component].get("category") == "arrow" for c in row):
                 continue
             ordered = sorted([(choice.gain, choice.label) for choice in row] + [(0, None)], key=lambda item: (-item[0], str(item[1])))
@@ -659,7 +667,7 @@ class STARJointMatcher:
         return fixed, certificates
 
     def _blocks(self, n, bundles, active, features, components):
-        """共享组选项和位号计数惩罚必须在同一区；独立 null 不连接不同区域。"""
+        """共享组选项、硬容量及位号惩罚必须在同一区；独立null不连接不同区域。"""
         parent = list(range(n))
         def find(i):
             while parent[i] != i:
@@ -670,18 +678,21 @@ class STARJointMatcher:
             parent[find(a)] = find(b)
         refs = defaultdict(set)
         arrow_texts = defaultdict(set)
+        value_texts = defaultdict(set)
         for index in active:
             bundle = bundles[index]
             for i in bundle.members[1:]:
                 unite(bundle.members[0], i)
             for choice in bundle.choices:
+                if self._uses_value(choice, features, components):
+                    value_texts[choice.component].add(choice.text)
                 if components[choice.component].get("category") == "arrow":
                     arrow_texts[choice.component].add(choice.text)
                 for c, kind, value in self._conflict_keys(choice, features, components):
                     if self._conflict_weight(kind):
                         refs[(c, kind)].add(choice.text)
-        # 同一箭头的竞争文本必须处于同一块，不能各自独立选择它。
-        for members in arrow_texts.values():
+        # 竞争同一箭头或器件数值槽的文本必须同块，包含同值文本和零软惩罚配置。
+        for members in [*arrow_texts.values(), *value_texts.values()]:
             members = sorted(members)
             for i in members[1:]:
                 unite(members[0], i)
@@ -707,6 +718,7 @@ class STARJointMatcher:
         counts = Counter()
         distinct = Counter()
         arrow_counts = Counter()
+        value_counts = Counter()
 
         def label(index):
             return bundles[index].choices[0].label if index is not None else None
@@ -721,14 +733,24 @@ class STARJointMatcher:
             if not ((i not in fixed or label(index) == fixed[i]) and (forbidden is None or (i, label(index)) != forbidden)):
                 return False
             target = arrowkey(index)
-            # 坐标改进时扣除自身原占用，既允许保留自己，也禁止占用别人的箭头。
-            return target is None or arrow_counts[target] - int(arrowkey(selection.get(i)) == target) < 1
+            # 坐标改进时扣除自身原占用，既允许保留自己，也禁止挤占已占用的容量。
+            value_target = valuekey(index)
+            return ((target is None or arrow_counts[target] - int(arrowkey(selection.get(i)) == target) < 1)
+                    and (value_target is None or value_counts[value_target] - int(valuekey(selection.get(i)) == value_target) < 1))
+        def valuekey(index):
+            if index is None:
+                return None
+            choice = bundles[index].choices[0]
+            return choice.component if self._uses_value(choice, features, components) else None
         def arrowkey(index):
             if index is None:
                 return None
             c = bundles[index].choices[0].component
             return c if components[c].get("category") == "arrow" else None
         def update(index, sign):
+            value_target = valuekey(index)
+            if value_target is not None:
+                value_counts[value_target] += sign
             target = arrowkey(index)
             if target is not None:
                 arrow_counts[target] += sign
@@ -737,7 +759,7 @@ class STARJointMatcher:
                 counts[key] += sign
                 distinct[key[:2]] += int(counts[key] > 0) - int(before > 0)
         order = members
-        if any(arrowkey(index) is not None for indices_i in singles.values() for index in indices_i):
+        if any(arrowkey(index) is not None or valuekey(index) is not None for indices_i in singles.values() for index in indices_i):
             # 先放置固定/替代审计中必须非空的文本，再按单项收益排序构造可行下界。
             order = sorted(members, key=lambda i: (i not in fixed and not (forbidden == (i, None)),
                            -max([0, *[gain(index) for index in singles[i]]]), i))
@@ -794,7 +816,9 @@ class STARJointMatcher:
             valid = valid and (forbidden is None or labels.get(forbidden[0]) != forbidden[1])
             arrow_owners = Counter(c.component for index in candidate for c in bundles[index].choices
                                    if components[c.component].get("category") == "arrow")
-            valid = valid and all(count <= 1 for count in arrow_owners.values())
+            value_owners = Counter(c.component for index in candidate for c in bundles[index].choices
+                                   if self._uses_value(c, features, components))
+            valid = valid and all(count <= 1 for count in [*arrow_owners.values(), *value_owners.values()])
             value = self._objective(bundles, candidate, features, components)
             if valid and value > best_value:
                 selected, rejected, best_value = candidate, candidate_null, value
@@ -808,15 +832,18 @@ class STARJointMatcher:
         multi = any(len(bundles[index].choices) > 1 for index in indices)
         refs = defaultdict(set)
         arrow_texts = defaultdict(set)
+        value_texts = defaultdict(set)
         for index in indices:
             for choice in bundles[index].choices:
+                if self._uses_value(choice, features, components):
+                    value_texts[choice.component].add(choice.text)
                 if components[choice.component].get("category") == "arrow":
                     arrow_texts[choice.component].add(choice.text)
                 for c, kind, value in self._conflict_keys(choice, features, components):
                     if self._conflict_weight(kind):
                         refs[(c, kind)].add(value)
         interacting = (multi or any(len(row) > 1 for row in refs.values())
-                       or any(len(row) > 1 for row in arrow_texts.values()))
+                       or any(len(row) > 1 for row in [*arrow_texts.values(), *value_texts.values()]))
         if not interacting:
             return dict(selected=sorted(selected), rejected=sorted(rejected), objective=best_value, bound=best_value,
                         status="DIRECT_OPTIMAL", seconds=time.perf_counter() - started)
@@ -831,8 +858,11 @@ class STARJointMatcher:
         by_label = defaultdict(list)
         by_ref = defaultdict(list)
         by_arrow = defaultdict(list)
+        by_value = defaultdict(list)
         for index, var in variables.items():
             for choice in bundles[index].choices:
+                if self._uses_value(choice, features, components):
+                    by_value[choice.component].append(var)
                 if components[choice.component].get("category") == "arrow":
                     by_arrow[choice.component].append(var)
                 by_text[choice.text].append(var)
@@ -843,7 +873,10 @@ class STARJointMatcher:
             model.add_exactly_one([nulls[i], *by_text[i]])
             if i in fixed:
                 model.add(nulls[i] == 1) if fixed[i] is None else model.add(sum(by_label[(i, fixed[i])]) == 1)
-        # 每个箭头总容量为 1；空绑定合法，约束在求解前建立，不做事后删文本。
+        # 同值文本也分别计数；复合文本及替代角色共享同一个器件数值槽。
+        for variables_for_value in by_value.values():
+            model.add(sum(variables_for_value) <= 1)
+        # 每个箭头总容量为1；空绑定合法，不做事后删文本。
         for variables_for_arrow in by_arrow.values():
             model.add(sum(variables_for_arrow) <= 1)
         if forbidden is not None:
@@ -1036,6 +1069,10 @@ class STARJointMatcher:
         if any(a.role != "terminal_name" for a in arrow_assignments) or any(
                 count > 1 for count in Counter(a.component_index for a in arrow_assignments).values()):
             raise RuntimeError("STARFlow-J 箭头角色或容量约束被违反")
+        value_owners = Counter(a.component_index for a in assignments
+                               if consumes_value_slot(features[a.text_index], components[a.component_index].get("category"), a.role))
+        if any(count > 1 for count in value_owners.values()):
+            raise RuntimeError("STARFlow-J 器件数值文本容量约束被违反")
         diagnostics = dict(solver="star_joint_cp_sat", config=asdict(self.config), objective=state["objective"],
                            objective_bound=state["bound"], rows=rows, assignment_details=details,
                            selected_groups=selected_groups, certificates=state["certificates"], blocks=state["blocks"],

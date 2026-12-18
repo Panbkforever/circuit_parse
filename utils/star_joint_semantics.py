@@ -60,6 +60,22 @@ class TextFeatures:
                     text_parts=self.text_parts)
 
 
+def consumes_value_slot(features: TextFeatures | None, category: str | None, role: str) -> bool:
+    """判断一条原始文本是否占用器件唯一的数值槽，返回布尔值。
+
+    普通器件按文本内在数值而非所选角色计数，因此同值重复、位号+数值
+    复合框及改选属性角色都不能绕过容量1。容差属于属性，端点/接地
+    的电压等文本属于名称，不占普通器件数值槽；纯位号不因含数字计数。
+    本函数不修改OCR、拆框或决定归属，未提供解析特征时按value角色约束。
+    """
+    if category in {'Circle', 'T-shape', 'arrow', 'double_arrow', 'ground'}:
+        return False
+    if features is not None and features.dimension == 'tolerance':
+        return False
+    return bool(role == 'value' or features is not None and (
+        features.value or any(p['role'] == 'value' for p in features.text_parts)))
+
+
 def arrow_terminal_support(features: TextFeatures) -> float:
     """估计文本直接归属箭头的端点名称支持，返回 0～1 的规则分。
 

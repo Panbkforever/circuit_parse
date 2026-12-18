@@ -11,6 +11,8 @@ import cv2
 import networkx as nx
 import numpy as np
 
+from .star_joint_semantics import consumes_value_slot, parse_text_features
+
 
 ROLE_NAMES = ("reference", "value", "auxiliary")
 
@@ -389,6 +391,7 @@ class AdaptiveCapacityFlowSolver:
         affinities: np.ndarray,
         annotation_flags: Sequence[bool],
         components: Optional[Sequence[Dict]] = None,
+        features: Optional[Sequence] = None,
     ) -> Tuple[List[STARAssignment], List[int], int]:
         text_count, component_count, _ = affinities.shape
         if text_count == 0 or component_count == 0:
@@ -401,6 +404,14 @@ class AdaptiveCapacityFlowSolver:
         graph.add_node(reject, demand=0)
         graph.add_edge(reject, sink, capacity=text_count, weight=0)
 
+        def uses_value(text_index, component_index, role_index):
+            category = components[component_index].get("category") if components is not None else None
+            feature = features[text_index] if features is not None else None
+            return consumes_value_slot(feature, category, ROLE_NAMES[role_index])
+
+        def candidate_node(text_index, component_index, role_index):
+            return role_nodes[(component_index, role_index, uses_value(text_index, component_index, role_index))]
+
         role_nodes = {}
         for component_index in range(component_count):
             component_node = ("component", component_index)
@@ -409,37 +420,41 @@ class AdaptiveCapacityFlowSolver:
             # 限制对象总出口容量，确保多角色槽也无法绕过箭头的一条文本上限。
             graph.add_edge(component_node, sink, capacity=1 if is_arrow else text_count, weight=0)
 
+            # 数值出口容量为1；数值文本即使选择reference/auxiliary也必须经过此出口。
+            value_gate = ("value_capacity", component_index)
+            graph.add_edge(value_gate, component_node, capacity=1, weight=0)
             for role_index, role in enumerate(ROLE_NAMES):
-                role_node = ("role", component_index, role_index)
-                role_nodes[(component_index, role_index)] = role_node
-                graph.add_node(role_node, demand=0)
-                support = self._support(
-                    affinities, component_index, role_index
-                )
-                max_slots = min(
-                    text_count,
-                    max(1, int(math.ceil(support)) + 1),
-                )
-                for slot in range(1, max_slots + 1):
-                    slot_node = ("slot", component_index, role_index, slot)
-                    graph.add_node(slot_node, demand=0)
-                    excess = max(0.0, slot - support)
-                    marginal = (
-                        self.ROLE_SLOPE[role] * (slot - 1)
-                        + int(105.0 * excess * excess)
+                for gated in (False, True):
+                    role_node = ("role", component_index, role_index, gated)
+                    role_nodes[(component_index, role_index, gated)] = role_node
+                    graph.add_node(role_node, demand=0)
+                    support = self._support(
+                        affinities, component_index, role_index
                     )
-                    graph.add_edge(
-                        role_node,
-                        slot_node,
-                        capacity=1,
-                        weight=int(marginal),
+                    max_slots = min(
+                        1 if gated else text_count,
+                        max(1, int(math.ceil(support)) + 1),
                     )
-                    graph.add_edge(
-                        slot_node,
-                        component_node,
-                        capacity=1,
-                        weight=0,
-                    )
+                    for slot in range(1, max_slots + 1):
+                        slot_node = ("slot", component_index, role_index, slot, gated)
+                        graph.add_node(slot_node, demand=0)
+                        excess = max(0.0, slot - support)
+                        marginal = (
+                            self.ROLE_SLOPE[role] * (slot - 1)
+                            + int(105.0 * excess * excess)
+                        )
+                        graph.add_edge(
+                            role_node,
+                            slot_node,
+                            capacity=1,
+                            weight=int(marginal),
+                        )
+                        graph.add_edge(
+                            slot_node,
+                            value_gate if gated else component_node,
+                            capacity=1,
+                            weight=0,
+                        )
 
         for text_index in range(text_count):
             text_node = ("text", text_index)
@@ -461,7 +476,7 @@ class AdaptiveCapacityFlowSolver:
                             continue
                     graph.add_edge(
                         text_node,
-                        role_nodes[(component_index, role_index)],
+                        candidate_node(text_index, component_index, role_index),
                         capacity=1,
                         weight=int((1.0 - affinity) * self.COST_SCALE),
                     )
@@ -478,7 +493,7 @@ class AdaptiveCapacityFlowSolver:
             matched = False
             for component_index in range(component_count):
                 for role_index, role in enumerate(ROLE_NAMES):
-                    role_node = role_nodes[(component_index, role_index)]
+                    role_node = candidate_node(text_index, component_index, role_index)
                     if flow[text_node].get(role_node, 0) <= 0:
                         continue
                     assignments.append(
@@ -663,7 +678,8 @@ class STARFlowMatcher:
         annotation_flags = [
             self.roles.is_annotation(text.get("text")) for text in texts
         ]
-        first, _, _ = self.flow.solve(affinities, annotation_flags, components)
+        features = [parse_text_features(text) for text in texts]
+        first, _, _ = self.flow.solve(affinities, annotation_flags, components, features)
         coherence = self._coherence_centroids(first, texts)
 
         pass_count = 1
@@ -673,7 +689,7 @@ class STARFlowMatcher:
             )
             pass_count = 2
         assignments, rejected, total_cost = self.flow.solve(
-            affinities, annotation_flags, components
+            affinities, annotation_flags, components, features
         )
         diagnostics.update(
             {
