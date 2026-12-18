@@ -1,6 +1,6 @@
 # 网表转换模块
 
-本文依据 AutoDL 项目 `/root/autodl-tmp/pcb_extract_copy/tools/convert_existing_netlist.py` 编写。核对日期：2026-12-10；脚本 SHA-256：`0a96a0fee3629bd1c24894a63b18ed7d998a08475a3053c2d7ed1c121055e13a`；审计记录中的规则版本为 `20261210.v22_category_compat`。脚本变化后应重新核对本文。
+本文依据 AutoDL 项目 `/root/autodl-tmp/pcb_extract_copy/tools/convert_existing_netlist.py` 编写。核对日期：2026-12-18；脚本 SHA-256：`a05da80ce1aaa1be4523db0c8c9954eca15096b53f28a2cc381bbaf794f4960d`；审计记录中的规则版本为 `20261218.v23_terminal_note_merge`。脚本变化后应重新核对本文。
 
 ## 职责与输入
 
@@ -30,7 +30,7 @@ cd /root/autodl-tmp/pcb_extract_copy
 
 - 源器件按类别映射为目标 `components`，保留对应关系于审计记录。普通器件优先使用已绑定的位号；无位号时生成组织用编号。
 - Circle 与 T-shape 有文本时按完整关键词、数字电压格式或包含 `supply` 的规则映射为电源、地或网络名称，全部忽略大小写；没有文本时转为网络名称，从原网表连接的芯片引脚继承名称，没有名称时使用明确的上游引脚编号。多个芯片引脚只选唯一直线连接者，无法确定时写 `unknown`，具体见下文。arrow 转为无引脚网络名称，沿用原名称继承规则。除 `supply` 按包含关系匹配外，关键词及电压格式均完整匹配已有文本。同一端点同时出现电源和接地证据时记录错误并待复核。
-- 已有 `terminal_annotations` 须有 `geometry_supported` 状态及有效终端和网络引用，才按已有文字生成目标标签对象；不凭空连接说明文本。
+- 已有 `terminal_annotations` 须有 `geometry_supported` 状态及有效终端和网络引用。独立 `terminal_label` 按已有文字生成目标标签对象；`terminal_note` 是已有端点的补充说明，按下面规则合并，不单独生成对象。
 - 电源和地使用 `#PWR` 序列，单引脚编号为 `1`。网络名称没有引脚，`value` 保留原文；同名对象的 `ref` 使用 `_1`、`_2` 等不冲突的后缀区分，连接引用相应 `ref` 或 `ref.number`，不新增对象 `id`，也不据同名自动合网。后缀会避开其他源名称及已使用引用；未重名的 `ref` 保持不变。
 - 源 Circle、T-shape 按文本转为网络名称时，从其唯一接触点所属导线的源切向判断 `direction`：水平为 `H`、垂直为 `V`。须核对正式/调试终端归属、物理网络、分支及唯一终端节点；切向主轴占比不足 0.9、分叉、无接触或证据矛盾时写 `NULL`。判断依据写入 `network_name_orientation_mappings`；不改变原有网络、对象框或路径。
 - 原终端文字标注转为网络名称时，也用标注的主终端及其唯一所属导线分支判断轴向，使用与 Circle、T-shape 网络名称相同的验证与切向阈值。终端可归属器件或不归属器件；仅依据主终端，不以其他候选终端、文字框或附近导线代替。判断依据写入 `network_annotation_orientation_mappings`；非网络名称的终端标注不适用此规则。
@@ -38,6 +38,16 @@ cd /root/autodl-tmp/pcb_extract_copy
 - 普通双引脚器件（电阻、电容、电感、二极管、齐纳二极管、保险丝、压敏电阻、马达）有两个唯一接触点且横纵偏移不相等时，以原图像素坐标确定主轴：横向左侧为 `1`、右侧为 `2`；纵向上侧为 `1`、下侧为 `2`。连接同步引用重新编号的同一源引脚，原印刷号如存在则保留在 `sequence`。缺接触点或主轴不明确时按旧规则编号，并记录 `ordinary_pin_side_unresolved` 警告，不能保证符合侧别规则；警告本身不改变转换通过状态。
 - 其他类别保留明确印刷的上游引脚号在 `number` 和 `sequence`；缺号分配未占用的组织编号，`sequence` 留空。固定单脚或双脚类别缺脚时可补空属性的占位脚，不虚构坐标或接线；源脚数超出类别要求时待复核。
 - 芯片引脚可使用冻结接触或文本框投射到器件边框，生成显示 `x_y` 和按侧排列的 `position`。接地及 Circle、T-shape 电源可根据源接触点填写 `direction`（`H`/`V`），具体见下文。其他普通器件的引脚坐标一般留空。芯片显示坐标与线路锚点可能不同，不能直接视为同一个坐标。
+
+### 已有电源/接地的补充说明（2026-12-18）
+
+源 `terminal_annotations` 中 `role: terminal_note` 的文本不能作为独立电源再输出。转换器核对主终端的 `component_id`、`pin_id`、`net_id`，以及 `source_text_members` 中唯一的 `bound_terminal_name` 来源；源对象必须为 Circle、T-shape 或 ground，原绑定名称必须一致，源引脚接触点和目标唯一引脚锚点也必须精确对应。
+
+验证通过后，完整说明文本写入已有电源/接地的 `value`，`position` 使用完整说明框；若引脚 `name` 原本等于绑定名称，也更新为完整说明。保持既有 `ref`、`direction`、引脚编号、侧别、`x_y`、线路锚点及连接路径，不新增对象或同位空路径。同名但端点不同的对象不合并，独立终端标签保持原规则。
+
+例如，第71行 LM3880 的 Circle `C0012` 已在 `T00000`、`N00004`、`[184,41]` 上绑定 `Input Supply`；补充说明 `Input Supply (2.7V - 5.5V)` 合并到 `#PWR03`，保留 `direction: H`、`position: right_1` 和 `x_y: [184,41]`，不再生成第二个电源对象。
+
+合并证据保存在 `terminal_note_merges`，数量记入 `counts.merged_terminal_notes`；`label_mapping` 仅统计独立生成的标签对象。无法核实归属、坐标无效、目标不是已有单脚电源/接地，或同一对象出现内容不同的多条补充说明时，记录错误并输出待复核结果，不猜测合并或另建电源。两份源 JSON 保持不变。
 
 ### 箭头名称
 

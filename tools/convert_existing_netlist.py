@@ -714,6 +714,53 @@ def text_symbol_type(text):
             '电源符号' if rule in POWER_TEXT_RULES else '网络名称'), rule
 
 
+def terminal_note_target(annotation, terminals, source_components, component_map,
+                         pin_map, target_components, anchors):
+    """核实补充说明所属的已有单脚电源/接地，返回目标对象、引脚引用和原因。
+
+    只接受源主终端、网络、绑定名称来源、源引脚接触及目标锚点全部一致的证据。
+    坐标单位为原图像素，使用精确源坐标对应，不按同名、邻近或候选终端合并。
+    证据不足返回失败原因，调用方保留审计并待复核，不能改建成独立电源。
+    """
+    terminal = terminals.get(annotation.get('terminal_id'), {})
+    if (annotation.get('status') != 'geometry_supported' or not terminal.get('net_id')
+            or annotation.get('net_id') != terminal['net_id']):
+        return None, None, 'terminal_or_network_mismatch'
+    owners = [m for m in annotation.get('source_text_members', [])
+              if m.get('role') == 'bound_terminal_name']
+    if len(owners) != 1 or owners[0].get('component_id') != terminal.get('component_id'):
+        return None, None, 'bound_name_owner_not_unique_or_mismatched'
+    owner = owners[0]
+    component = source_components.get(terminal.get('component_id'), {})
+    if component.get('category') not in ENDPOINT_CATEGORIES | {'ground'}:
+        return None, None, 'unsupported_source_component'
+    if not any(a.get('role') == 'terminal_name' and a.get('content') == owner.get('text')
+               and a.get('content') for a in component.get('text_attributes', [])):
+        return None, None, 'bound_name_not_in_source_component'
+    target = target_components.get(component_map.get(component.get('id')))
+    if target is None or target.get('type') not in {'电源符号', '接地符号'} or len(target['pins']) != 1:
+        return None, None, 'target_not_single_pin_power_or_ground'
+    pins = component.get('pins', [])
+    if len(pins) != 1 or pins[0].get('id') != terminal.get('pin_id'):
+        return None, None, 'source_pin_mismatch'
+    endpoint = pin_map.get(terminal.get('pin_id'))
+    try:
+        coord = point(terminal.get('point'))
+        contact_points = {point(q.get('point')) for q in pins[0].get('contacts', [])
+                          if q.get('terminal_id') == terminal.get('id')}
+    except (TypeError, ValueError, OverflowError):
+        return None, None, 'invalid_source_contact_point'
+    if (anchors.get(endpoint) != coord or contact_points != {coord}
+            or endpoint != f"{target['ref']}.{target['pins'][0]['number']}"):
+        return None, None, 'source_contact_or_target_anchor_mismatch'
+    box = annotation.get('bbox')
+    if (not isinstance(box, (list, tuple)) or len(box) != 4
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in box)
+            or box[0] > box[2] or box[1] > box[3]):
+        return None, None, 'invalid_note_bbox'
+    return target, endpoint, None
+
+
 def component_value(component, ground_references):
     """沿用已绑定参数/型号；DNI 独立标记统一移到末尾，不重复追加。"""
     attrs = component.get('text_attributes', [])
@@ -1164,7 +1211,7 @@ def convert(source_path):
     hashes = {str(p): digest(p) for p in (source_path, debug_path)}
     warnings, errors = [], []
     audit = {'source_files_sha256': hashes, 'warnings': warnings, 'errors': errors,
-             'conversion_rules_version': '20261210.v22_category_compat',
+             'conversion_rules_version': '20261218.v23_terminal_note_merge',
              'pending_policy_decisions': [],
              'circle_power_reference_policy': '电源/接地 Circle 的连接端点统一使用 #PWRxx.1，与对象 ref 和单引脚 number 对应',
              'junction_policy': '仅将源 topology_objects 中的连接点逐一映射为 JD；分区、自由端点和闭环不生成对象',
@@ -1178,6 +1225,8 @@ def convert(source_path):
              'component_mapping': [], 'terminal_mapping': [], 'node_mapping': [],
              'evidenced_contact_mappings': [], 'rejected_contact_evidence': [],
              'connection_mapping': [], 'label_mapping': [], 'endpoint_reclassifications': [],
+             'terminal_note_policy': '同一源端点的补充说明合并到已有单脚电源/接地；核实归属及锚点，不新增对象或连接，证据不足待复核',
+             'terminal_note_merges': [],
              'endpoint_text_policy': 'Circle 与 T-shape 有文本按文本判类；无文本转网络名称，继承源芯片引脚名称或明确上游编号，多引脚选择唯一直线连接，否则 unknown；arrow 规则不变',
              'unnamed_endpoint_name_mappings': [],
              'arrow_direction_policy': '原图尖头判断左右上下及双向写入 value；可靠轴向写入 direction，position 保存源箭头框；证据不足时方向留空',
@@ -1195,7 +1244,8 @@ def convert(source_path):
     anchors, pin_map, component_map = {}, {}, {}
     # 所有源名称提前预留，后缀引用不能占用其他对象的原名称；value 保留原文。
     label_counts = Counter(a.get('text') for a in source.get('terminal_annotations', [])
-                           if a.get('text') and text_symbol_type(a['text'])[0] == '网络名称')
+                           if a.get('role') != 'terminal_note' and a.get('text')
+                           and text_symbol_type(a['text'])[0] == '网络名称')
     label_names = set(label_counts)
     explicit_refs = {str(a.get('content')) for c in source['components']
                      for a in c.get('text_attributes', []) if a.get('role') == 'reference' and a.get('content')}
@@ -1597,9 +1647,38 @@ def convert(source_path):
         branch_paths[bid]=expanded
     terminal_vertex, splits = {}, defaultdict(dict)
     labels_by_tid = defaultdict(list)
+    target_components = {c['ref']: c for c in components}
+    merged_notes = {}
     for a in source.get('terminal_annotations', []):
         text, tid = a.get('text'), a.get('terminal_id')
         t = terminals.get(tid)
+        if a.get('role') == 'terminal_note':
+            # 补充说明不是新的端点标签；在对象/引脚生成后合并，保持原方向与接线。
+            obj, endpoint, reason = terminal_note_target(
+                a, terminals, source_components, component_map, pin_map, target_components, anchors)
+            if not text or reason is not None:
+                errors.append({'type': 'terminal_note_merge_invalid', 'reason': reason or 'empty_note',
+                               'annotation': a})
+                continue
+            if obj['ref'] in merged_notes and merged_notes[obj['ref']] != text:
+                errors.append({'type': 'terminal_note_merge_conflict', 'ref': obj['ref'],
+                               'previous_text': merged_notes[obj['ref']], 'annotation': a})
+                continue
+            before = {'value': obj['value'], 'position': list(obj['position']),
+                      'pin_name': obj['pins'][0]['name']}
+            obj['value'] = text
+            obj['position'] = list(a['bbox'])
+            # 已有引脚名称引用原标签时同步完整文本，保留其它引脚属性与内部线路锚点。
+            bound_name = next(m['text'] for m in a['source_text_members']
+                              if m.get('role') == 'bound_terminal_name')
+            if obj['pins'][0]['name'] == bound_name:
+                obj['pins'][0]['name'] = text
+            merged_notes[obj['ref']] = text
+            audit['terminal_note_merges'].append({'source_annotation': a, 'ref': obj['ref'],
+                'connection_reference': endpoint, 'anchor': xy(anchors[endpoint]),
+                'before': before, 'value': text, 'position': list(obj['position']),
+                'direction': obj['direction'], 'pin': deepcopy(obj['pins'][0])})
+            continue
         if not text or not t or not t.get('net_id') or a.get('status') != 'geometry_supported':
             errors.append({'type': 'label_connection_evidence_invalid', 'annotation': a})
             continue
@@ -2028,6 +2107,7 @@ def convert(source_path):
     audit['counts'] = {'components': len(components), 'source_components': len(source['components']),
         'network_labels': sum(c['type'] == '网络名称' for c in components),
         'terminal_annotation_objects': len(audit['label_mapping']),
+        'merged_terminal_notes': len(audit['terminal_note_merges']),
         'terminal_annotation_labels': sum(m['type'] == '网络名称' for m in audit['label_mapping']),
         'reclassified_endpoint_labels': len(audit['endpoint_reclassifications']),
         'evidenced_contacts': len(audit['evidenced_contact_mappings']),
